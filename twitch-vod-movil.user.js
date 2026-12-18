@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Twitch VOD (móvil): audio original + audio importado del PC
 // @namespace    twitch-vod-sin-mute-movil
-// @version      1.1.0
-// @description  Versión para el móvil (Firefox para Android con Tampermonkey, en «Versión para ordenador»). Recupera el audio de los VODs muteados mientras Twitch lo conserva, pone el audio que importes desde el script del PC (botón «Exportar» allí), marca cada tramo en la barra, evita anuncios y tiene modo incógnito para el chat y botones para retroceder y avanzar en los VODs. No guarda audio por su cuenta.
+// @version      1.2.0
+// @description  Versión para el móvil (Firefox para Android con Tampermonkey, en «Versión para ordenador»). Recupera el audio de los VODs muteados mientras Twitch lo conserva, pone el audio que importes desde el script del PC (botón «Exportar» allí), marca cada tramo en la barra, evita anuncios y tiene modo incógnito para el chat, botones para retroceder y avanzar en los VODs y evita que tocar el vídeo lo pause. No guarda audio por su cuenta.
 // @match        https://www.twitch.tv/*
 // @run-at       document-start
 // @grant        none
@@ -33,7 +33,7 @@
   };
 
   // ───────────── Ajustes del menú (se guardan en este navegador) ─────────────
-  const AJUSTES_DEF = { guardarAudio: false, limiteMB: 200, anunciosDirectos: true, anunciosVods: true, incognito: false, salto: 5, confirmarBarra: true };
+  const AJUSTES_DEF = { guardarAudio: false, limiteMB: 200, anunciosDirectos: true, anunciosVods: true, incognito: false, salto: 5, confirmarBarra: true, toqueSinPausa: true };
   const AJUSTES = (() => {
     try { return Object.assign({}, AJUSTES_DEF, JSON.parse(localStorage.getItem('tvsm-ajustes') || '{}')); }
     catch (e) { return Object.assign({}, AJUSTES_DEF); }
@@ -2432,6 +2432,8 @@
         el('p', { className: 'tvsm-nota' }, 'Botones junto al volumen del vídeo, solo en los VODs.'),
         casilla('Preguntar antes de saltar al tocar la barra', 'confirmarBarra',
           'Así no pierdes por dónde ibas si tocas la barra sin querer. No se puede arrastrar mientras esté activado.'),
+        casilla('Tocar el vídeo no lo pausa', 'toqueSinPausa',
+          'Con el dedo, un toque en el vídeo muestra u oculta la barra de abajo. Para pausar, usa su botón. En directos y VODs.'),
       ]),
     );
   }
@@ -2562,6 +2564,45 @@
     ancla.after(caja);
   }
   setInterval(montarSaltos, 1000);
+
+  // ───────────── 7c. Tocar el vídeo no lo pausa ─────────────
+  // En «Versión para ordenador» Twitch se comporta como en el PC: la barra sale
+  // al pasar el ratón y un clic en el vídeo pausa. Con el dedo no hay «pasar por
+  // encima», así que el primer toque ya pausa. Si el toque es con el dedo, se le
+  // quita el clic a Twitch: el toque solo muestra la barra y se pausa con su botón.
+  // Twitch, con un toque, muestra la barra y además pausa (en su onTouchEnd y onClick
+  // de esa capa). Se le quitan esos eventos y se usa solo su función de mostrar u
+  // ocultar la barra (togglePlayerActivity): un toque la enseña, otro la esconde.
+  const CAPA_VIDEO = '[data-a-target="player-overlay-click-handler"]';
+  let ultimoPuntero = '';
+  const capaTocada = (e) => AJUSTES.toqueSinPausa && e.target && e.target.closest && e.target.closest(CAPA_VIDEO);
+  function alternarBarra(capa) {
+    try {
+      const k = Object.keys(capa).find((x) => x.startsWith('__reactFiber'));
+      for (let f = k && capa[k], n = 0; f && n < 15; f = f.return, n++) {
+        const p = f.stateNode && f.stateNode.props;
+        if (p && typeof p.togglePlayerActivity === 'function') { p.togglePlayerActivity(); return; }
+      }
+    } catch (e) {}
+    // Si Twitch cambia por dentro: al menos que se vea la barra como al mover el ratón.
+    capa.dispatchEvent(new MouseEvent('mousemove', { bubbles: true }));
+  }
+  window.addEventListener('pointerdown', (e) => { ultimoPuntero = e.pointerType; }, { capture: true, passive: true });
+  window.addEventListener('touchend', (e) => {
+    const capa = capaTocada(e);
+    if (!capa) return;
+    e.stopPropagation();
+    e.stopImmediatePropagation();
+    // Como hace Twitch: sin esto el navegador simula después un ratón que «se va»
+    // del vídeo, y Twitch vuelve a ocultar la barra al momento.
+    if (e.cancelable) e.preventDefault();
+    if (!e.touches.length && e.changedTouches.length === 1) alternarBarra(capa); // un dedo, no al pellizcar
+  }, { capture: true, passive: false });
+  window.addEventListener('click', (e) => {
+    if (ultimoPuntero !== 'touch' || !capaTocada(e)) return;
+    e.stopPropagation();
+    e.stopImmediatePropagation();
+  }, { capture: true });
 
   // ───────────── 8. Mensajitos ─────────────
   let ultimoAnuncio = 0;

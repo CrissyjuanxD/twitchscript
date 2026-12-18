@@ -31,7 +31,8 @@ Tampermonkey busca solo las versiones nuevas desde ese enlace.
 En los VODs, junto al volumen, hay dos botones para retroceder y avanzar (5 segundos de serie). En el menú del altavoz, apartado **Reproductor**, puedes:
 
 - elegir cuántos segundos saltan: 5, 10, 15, 20, 25 o 30;
-- activar o desactivar que pregunte antes de saltar cuando tocas la barra de reproducción (viene activado).
+- activar o desactivar que pregunte antes de saltar cuando tocas la barra de reproducción (viene activado);
+- activar o desactivar que tocar el vídeo no lo pause (viene activado): un toque muestra u oculta la barra de abajo, y se pausa con su botón.
 
 ## Llevar tu audio guardado al móvil
 
