@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Twitch VOD (móvil): audio original + audio importado del PC
 // @namespace    twitch-vod-sin-mute-movil
-// @version      1.0.1
-// @description  Versión para el móvil (Firefox para Android con Tampermonkey, en «Versión para ordenador»). Recupera el audio de los VODs muteados mientras Twitch lo conserva, pone el audio que importes desde el script del PC (botón «Exportar» allí), marca cada tramo en la barra, evita anuncios y tiene modo incógnito para el chat. No guarda audio por su cuenta.
+// @version      1.1.0
+// @description  Versión para el móvil (Firefox para Android con Tampermonkey, en «Versión para ordenador»). Recupera el audio de los VODs muteados mientras Twitch lo conserva, pone el audio que importes desde el script del PC (botón «Exportar» allí), marca cada tramo en la barra, evita anuncios y tiene modo incógnito para el chat y botones para retroceder y avanzar en los VODs. No guarda audio por su cuenta.
 // @match        https://www.twitch.tv/*
 // @run-at       document-start
 // @grant        none
@@ -33,12 +33,14 @@
   };
 
   // ───────────── Ajustes del menú (se guardan en este navegador) ─────────────
-  const AJUSTES_DEF = { guardarAudio: false, limiteMB: 200, anunciosDirectos: true, anunciosVods: true, incognito: false };
+  const AJUSTES_DEF = { guardarAudio: false, limiteMB: 200, anunciosDirectos: true, anunciosVods: true, incognito: false, salto: 5, confirmarBarra: true };
   const AJUSTES = (() => {
     try { return Object.assign({}, AJUSTES_DEF, JSON.parse(localStorage.getItem('tvsm-ajustes') || '{}')); }
     catch (e) { return Object.assign({}, AJUSTES_DEF); }
   })();
   AJUSTES.guardarAudio = false; // en el móvil no se guarda nada: solo se usa el audio importado
+  const SALTOS = [5, 10, 15, 20, 25, 30]; // segundos que se pueden elegir para retroceder/avanzar
+  if (!SALTOS.includes(AJUSTES.salto)) AJUSTES.salto = 5;
   function guardarAjustes() {
     try { localStorage.setItem('tvsm-ajustes', JSON.stringify(AJUSTES)); } catch (e) {}
     try { bc && bc.postMessage({ tipo: 'ajustes', ajustes: ajustesWorker() }); } catch (e) {}
@@ -80,6 +82,12 @@
       'border:0;border-radius:.4rem;background:transparent;color:var(--color-text-base,#efeff1);cursor:pointer;flex:none}',
     '#tvsm-boton:hover,#tvsm-boton[aria-expanded="true"]{background:var(--color-background-button-text-hover,rgba(83,83,95,.48))}',
     '#tvsm-boton{position:relative}',
+    // Botones de retroceder/avanzar junto al volumen del reproductor.
+    '#tvsm-saltos{display:inline-flex;align-items:center;flex:none}',
+    '.tvsm-salto{display:inline-flex;align-items:center;justify-content:center;width:3rem;height:3rem;padding:0;margin:0 .1rem;' +
+      'border:0;border-radius:.4rem;background:transparent;color:#fff;cursor:pointer;touch-action:manipulation}',
+    '.tvsm-salto:hover,.tvsm-salto:active{background:rgba(255,255,255,.18)}',
+    '.tvsm-salto svg{display:block;overflow:visible}',
     // Anuncios en recuadro: normalmente ni se piden (ver el reproductor), esto es por si acaso.
     'html[data-tvsm-sin-recuadros] .stream-display-ad__wrapper{display:none!important}',
     // Si aun así llega uno, Twitch encoge el vídeo para hacerle hueco (y deja el
@@ -2411,8 +2419,149 @@
         casilla('Saltar anuncios en directos', 'anunciosDirectos'),
         casilla('Saltar anuncios en VODs', 'anunciosVods'),
       ]),
+      el('section', {}, [
+        el('h3', {}, 'Reproductor'),
+        el('label', {}, [
+          el('span', {}, 'Retroceder y avanzar'),
+          el('select', { onchange: (e) => {
+            AJUSTES.salto = Number(e.target.value);
+            guardarAjustes();
+            montarSaltos();
+          } }, SALTOS.map((n) => el('option', { value: String(n), selected: n === AJUSTES.salto }, n + ' s'))),
+        ]),
+        el('p', { className: 'tvsm-nota' }, 'Botones junto al volumen del vídeo, solo en los VODs.'),
+        casilla('Preguntar antes de saltar al tocar la barra', 'confirmarBarra',
+          'Así no pierdes por dónde ibas si tocas la barra sin querer. No se puede arrastrar mientras esté activado.'),
+      ]),
     );
   }
+
+  // ───────────── 7b. Retroceder y avanzar (junto al volumen) ─────────────
+  // En Firefox para Android no hay teclado ni doble toque para saltar en los VODs.
+  // Se usa el propio reproductor de Twitch (seekTo): si solo se cambia el
+  // currentTime del <video>, el reproductor no siempre carga el trozo nuevo.
+  let playerSalto = null;
+  // destino(posición, duración) → segundo al que ir.
+  function moverA(destino) {
+    const video = document.querySelector('[data-a-target="video-player"] video') || document.querySelector('video');
+    const ajustar = (t, dur) => Math.max(0, isFinite(dur) && dur > 0 ? Math.min(dur - 0.5, t) : t);
+    const intentar = (p) => {
+      if (!p || typeof p.seekTo !== 'function') return false;
+      const pos = typeof p.getPosition === 'function' ? p.getPosition() : video && video.currentTime;
+      const dur = typeof p.getDuration === 'function' ? p.getDuration() : video && video.duration;
+      if (!isFinite(pos)) return false;
+      const t = destino(pos, dur);
+      if (!isFinite(t)) return false;
+      p.seekTo(ajustar(t, dur));
+      return true;
+    };
+    try { if (intentar(playerSalto)) return; } catch (e) {}
+    try { playerSalto = reproductorTwitch().player; if (intentar(playerSalto)) return; } catch (e) { playerSalto = null; }
+    if (video && isFinite(video.currentTime)) { // último recurso
+      const t = destino(video.currentTime, video.duration);
+      if (isFinite(t)) video.currentTime = ajustar(t, video.duration);
+    }
+  }
+  const saltar = (seg) => moverA((pos) => pos + seg);
+
+  // Duración del VOD: la del reproductor de Twitch o, si no, la del <video>.
+  function duracionVideo() {
+    try { const d = playerSalto && playerSalto.getDuration(); if (isFinite(d) && d > 0) return d; } catch (e) {}
+    const video = document.querySelector('[data-a-target="video-player"] video') || document.querySelector('video');
+    return video && isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
+  }
+  function reloj(seg) {
+    seg = Math.max(0, Math.floor(seg));
+    const h = Math.floor(seg / 3600), m = Math.floor(seg / 60) % 60, x = seg % 60;
+    return (h ? h + ':' + String(m).padStart(2, '0') : m) + ':' + String(x).padStart(2, '0');
+  }
+
+  // Tocar la barra por error hace perder por dónde ibas: antes de saltar se pregunta.
+  // Se captura en window (antes que Twitch) y el toque no le llega al reproductor.
+  const ZONA_BARRA = '[data-a-target="player-seekbar"],.seekbar-interaction-area,.seekbar-bar';
+  let preguntando = false;
+  function toqueEnBarra(e) {
+    if (!AJUSTES.confirmarBarra || !enVod()) return null;
+    const zona = e.target && e.target.closest && e.target.closest(ZONA_BARRA);
+    if (!zona) return null;
+    const controles = zona.closest('.player-controls, [data-a-target="player-controls"]') || document;
+    return zona.matches('.seekbar-bar') ? zona : zona.querySelector('.seekbar-bar') || controles.querySelector('.seekbar-bar') || zona;
+  }
+  for (const ev of ['pointerdown', 'mousedown', 'touchstart', 'touchmove', 'touchend', 'mouseup', 'click', 'dblclick']) {
+    window.addEventListener(ev, (e) => {
+      if (!toqueEnBarra(e)) return;
+      e.stopPropagation();
+      e.stopImmediatePropagation();
+    }, { capture: true, passive: true });
+  }
+  window.addEventListener('pointerup', (e) => {
+    const barra = toqueEnBarra(e);
+    if (!barra) return;
+    e.stopPropagation();
+    e.stopImmediatePropagation();
+    if (preguntando || (e.pointerType === 'mouse' && e.button !== 0)) return;
+    const r = barra.getBoundingClientRect(), dur = duracionVideo();
+    if (!r.width || !dur) return;
+    let f = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
+    if (getComputedStyle(barra).direction === 'rtl') f = 1 - f;
+    const t = f * dur;
+    preguntando = true;
+    // confirm() se abre después de que termine el toque (si no, a veces se pierde).
+    setTimeout(() => {
+      try { if (confirm('¿Ir a ' + reloj(t) + '?')) moverA(() => t); }
+      finally { setTimeout(() => { preguntando = false; }, 300); }
+    }, 0);
+  }, { capture: true });
+
+  function iconoSalto(adelante, seg) {
+    const s = document.createElementNS(SVGNS, 'svg');
+    s.setAttribute('width', '26'); s.setAttribute('height', '26'); s.setAttribute('viewBox', '0 0 24 24');
+    s.setAttribute('fill', 'currentColor');
+    // Dos flechas (◀◀ o ▶▶) y debajo los segundos que salta.
+    const d = adelante ? ['M3 3l8 6-8 6z', 'M12 3l8 6-8 6z'] : ['M21 3l-8 6 8 6z', 'M12 3L4 9l8 6z'];
+    for (const x of d) {
+      const p = document.createElementNS(SVGNS, 'path');
+      p.setAttribute('d', x);
+      s.append(p);
+    }
+    const t = document.createElementNS(SVGNS, 'text');
+    t.setAttribute('x', '12'); t.setAttribute('y', '23.5'); t.setAttribute('text-anchor', 'middle');
+    t.setAttribute('font-size', '8'); t.setAttribute('font-weight', '700'); t.setAttribute('font-family', 'Inter,Roobert,Arial,sans-serif');
+    t.textContent = String(seg);
+    s.append(t);
+    return s;
+  }
+
+  function botonSalto(adelante) {
+    const seg = AJUSTES.salto;
+    const texto = (adelante ? 'Avanzar ' : 'Retroceder ') + seg + ' s';
+    const parar = (e) => e.stopPropagation(); // que el toque no llegue al vídeo (pausa/controles)
+    return el('button', {
+      type: 'button', className: 'tvsm-salto', title: texto, 'aria-label': texto,
+      onpointerdown: parar, onpointerup: parar, ontouchstart: parar, ontouchend: parar,
+      onclick: (e) => { e.preventDefault(); e.stopPropagation(); saltar(adelante ? seg : -seg); },
+    }, iconoSalto(adelante, seg));
+  }
+
+  function montarSaltos() {
+    const actual = document.getElementById('tvsm-saltos');
+    if (!enVod()) { if (actual) actual.remove(); return; }
+    const mute = document.querySelector('[data-a-target="player-mute-unmute-button"]');
+    if (!mute) return;
+    if (actual && actual.isConnected && actual.dataset.salto === String(AJUSTES.salto) &&
+        actual.parentElement && actual.parentElement.contains(mute)) return;
+    if (actual) actual.remove();
+    // Se pone justo después del bloque del volumen (botón + barra deslizante).
+    const grupo = mute.closest('.player-controls__left-control-group');
+    let ancla = mute;
+    if (grupo) while (ancla.parentElement && ancla.parentElement !== grupo) ancla = ancla.parentElement;
+    else if (mute.parentElement) ancla = mute.parentElement;
+    if (!ancla.parentElement) return;
+    const caja = el('div', { id: 'tvsm-saltos' }, [botonSalto(false), botonSalto(true)]);
+    caja.dataset.salto = String(AJUSTES.salto);
+    ancla.after(caja);
+  }
+  setInterval(montarSaltos, 1000);
 
   // ───────────── 8. Mensajitos ─────────────
   let ultimoAnuncio = 0;

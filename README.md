@@ -28,6 +28,11 @@ Tampermonkey busca solo las versiones nuevas desde ese enlace.
 2. Instala `twitch-vod-movil.user.js`.
 3. Entra en `www.twitch.tv` y activa **Versión para ordenador** en el menú ⋮ de Firefox. Si no, Twitch abre su web para móvil y el script no actúa.
 
+En los VODs, junto al volumen, hay dos botones para retroceder y avanzar (5 segundos de serie). En el menú del altavoz, apartado **Reproductor**, puedes:
+
+- elegir cuántos segundos saltan: 5, 10, 15, 20, 25 o 30;
+- activar o desactivar que pregunte antes de saltar cuando tocas la barra de reproducción (viene activado).
+
 ## Llevar tu audio guardado al móvil
 
 1. En el PC: menú del altavoz (barra superior de Twitch) → **Audio guardado** → **Exportar**. Se descarga un archivo `.tvsm`.
