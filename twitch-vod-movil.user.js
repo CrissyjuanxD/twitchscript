@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Twitch VOD (móvil): audio original + audio importado del PC
 // @namespace    twitch-vod-sin-mute-movil
-// @version      1.0.0
+// @version      1.0.1
 // @description  Versión para el móvil (Firefox para Android con Tampermonkey, en «Versión para ordenador»). Recupera el audio de los VODs muteados mientras Twitch lo conserva, pone el audio que importes desde el script del PC (botón «Exportar» allí), marca cada tramo en la barra, evita anuncios y tiene modo incógnito para el chat. No guarda audio por su cuenta.
 // @match        https://www.twitch.tv/*
 // @run-at       document-start
@@ -2096,7 +2096,8 @@
     const cab = new Uint8Array(19);
     cab.set([0x4f, 0x70, 0x75, 0x73, 0x48, 0x65, 0x61, 0x64, 1, 1]); // "OpusHead", versión 1, mono
     new DataView(cab.buffer).setUint32(12, 48000, true);
-    const etiquetas = new Uint8Array(16);
+    // Los 4 últimos bytes (a cero) son el número de comentarios: sin ellos Firefox rechaza el archivo.
+    const etiquetas = new Uint8Array(20);
     etiquetas.set([0x4f, 0x70, 0x75, 0x73, 0x54, 0x61, 0x67, 0x73, 4, 0, 0, 0, 0x74, 0x76, 0x73, 0x6d]); // "OpusTags", "tvsm"
     const paginas = [paginaOgg(cab, 0, 0, 2), paginaOgg(etiquetas, 0, 1, 0)];
     const datos = new Uint8Array(reg.datos), tam = new Uint16Array(reg.tamanos);
@@ -2115,6 +2116,9 @@
     return oc.decodeAudioData(ogg.buffer);
   }
 
+  // Para la línea de diagnóstico del menú.
+  const diag = { bien: 0, mal: 0, via: '', error: '' };
+
   async function prepararTrozo(vod, n) {
     const clave = vod + '|' + n;
     if (reproductor.cache.has(clave) || reproductor.cargando.has(clave)) return;
@@ -2124,12 +2128,19 @@
       if (!reg) return;
       let buf = null;
       if (typeof AudioDecoder === 'function' && !CONFIG.forzarOgg) {
-        try { buf = await decodificarWebCodecs(reg); } catch (e) { buf = null; }
+        // Con tope de tiempo, por si el navegador lo anuncia pero no responde.
+        try {
+          buf = await Promise.race([decodificarWebCodecs(reg), new Promise((ok, mal) => setTimeout(() => mal(new Error('tiempo')), 3000))]);
+          diag.via = 'WebCodecs';
+        } catch (e) { buf = null; }
       }
-      if (!buf) buf = await decodificarOgg(reg); // navegadores sin WebCodecs (Firefox en Android…)
+      if (!buf) { buf = await decodificarOgg(reg); diag.via = 'Ogg'; } // navegadores sin WebCodecs (Firefox en Android…)
+      diag.bien++;
       reproductor.cache.set(clave, { buf, desfase: reg.desfase || 0 });
       while (reproductor.cache.size > 12) reproductor.cache.delete(reproductor.cache.keys().next().value);
     } catch (e) {
+      diag.mal++;
+      diag.error = String((e && (e.message || e.name)) || e).slice(0, 80);
       if (CONFIG.debug) console.warn('[tvsm] no se pudo leer el audio guardado', n, e);
     } finally {
       reproductor.cargando.delete(clave);
@@ -2141,6 +2152,33 @@
     reproductor.video = video;
     for (const ev of ['pause', 'seeking', 'ratechange', 'waiting', 'emptied']) video.addEventListener(ev, pararTodo);
     for (const ev of ['playing', 'seeked']) video.addEventListener(ev, () => setTimeout(tic, 0));
+  }
+
+  // El navegador no deja sonar nada hasta que se toca la página: el audio se
+  // prepara y se activa en el propio toque (hacerlo después no siempre vale).
+  function prepararCtx() {
+    if (!reproductor.ctx) {
+      reproductor.ctx = new AudioContext();
+      reproductor.gain = reproductor.ctx.createGain();
+      reproductor.gain.connect(reproductor.ctx.destination);
+    }
+    return reproductor.ctx;
+  }
+  for (const ev of ['touchend', 'pointerup', 'click', 'keydown']) {
+    window.addEventListener(ev, () => {
+      const v = vodActual ? vods.get(vodActual) : null;
+      if (!v || !v.guardados.size) return; // solo si este VOD tiene audio importado
+      try { const c = prepararCtx(); if (c.state !== 'running') c.resume().catch(() => {}); } catch (e) {}
+    }, { capture: true, passive: true });
+  }
+
+  function textoDiag() {
+    const v = vodActual ? vods.get(vodActual) : null;
+    if (!v || !v.guardados.size) return '';
+    const video = document.querySelector('video');
+    return 'Estado del audio importado: ' + (reproductor.ctx ? (reproductor.ctx.state === 'running' ? 'activo' : 'bloqueado, toca la pantalla') : 'sin usar todavía') +
+      ' · leídos ' + diag.bien + (diag.via ? ' (' + diag.via + ')' : '') + ' · fallos ' + diag.mal +
+      (diag.error ? ' (' + diag.error + ')' : '') + (video && (video.muted || !video.volume) ? ' · el vídeo está silenciado' : '');
   }
 
   function tic() {
@@ -2162,12 +2200,7 @@
     if (!ventana.length) { if (reproductor.fuentes.size) pararTodo(); return; }
     for (const n of ventana) prepararTrozo(vodActual, n);
 
-    if (!reproductor.ctx) {
-      reproductor.ctx = new AudioContext();
-      reproductor.gain = reproductor.ctx.createGain();
-      reproductor.gain.connect(reproductor.ctx.destination);
-    }
-    const ctx = reproductor.ctx;
+    const ctx = prepararCtx();
     if (ctx.state !== 'running') { ctx.resume().catch(() => {}); return; }
     reproductor.gain.gain.value = video.muted ? 0 : video.volume;
 
@@ -2354,6 +2387,7 @@
         el('button', { className: 'tvsm-btn', onclick: () => archivo.click() }, 'Importar audio'),
         el('div', { id: 'tvsm-estado-vod', className: 'tvsm-nota' }, estadoVod()),
         el('p', { className: 'tvsm-nota' }, 'Ocupa ' + mb(total) + ' en este navegador'),
+        el('p', { className: 'tvsm-nota' }, textoDiag()),
       ]),
       el('section', {}, [
         el('h3', {}, 'Audio guardado (' + lista.length + ')'),
