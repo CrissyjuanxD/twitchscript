@@ -31,6 +31,9 @@ Lo que se publica en `main` es lo que instala Tampermonkey: no subir ahí nada a
 - Firefox exige que el paquete OpusTags incluya el número de comentarios (4 bytes); Chrome no.
 - No cambiar el nombre ni el esquema de IndexedDB `tvsm-audio`: borraría el audio guardado de los usuarios.
 - El token del chat se queda en memoria y solo se envía al IRC de Twitch.
+- Carpeta de un directo en el CDN: `https://<dominio>.cloudfront.net/<sha1(canal_id_inicio)[0..20]>_<canal>_<id>_<inicio>/<calidad>/index-dvr.m3u8` (inicio en segundos Unix). Existe aunque el VOD no se publique, durante unas semanas. HEAD falla por CORS: usar GET (403 si no existe).
+- De los directos no publicados, GQL solo da el ID (`clip.broadcast.id`, `user.lastBroadcast.id`). `clip.videoOffsetSeconds` es null sin VOD y `lastBroadcast.startedAt` es en realidad la hora del final. Por eso el inicio se busca a fuerza bruta (unas 300 peticiones por segundo).
+- El reproductor de VODs no publicados se abre en `twitch.tv/robots.txt#tvsm-vod=…`: el script detecta ese hash, hace `return` antes de todo lo demás y usa hls.js 1.7.5 de jsDelivr, comprobado con su SHA-256.
 
 ## Pruebas
 

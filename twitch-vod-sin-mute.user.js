@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Twitch VOD: tramos muteados en verde/rojo + audio original si existe
 // @namespace    twitch-vod-sin-mute
-// @version      2.5.0
-// @description  Recupera el audio de los VODs muteados mientras Twitch lo conserva, puede guardarlo comprimido en el navegador para cuando ya no esté, marca cada tramo en la barra (verde, verde amarillento o rojo), evita los anuncios de directos y VODs y tiene un modo incógnito para el chat de los directos. Todo se maneja desde un botón en la barra superior de Twitch.
+// @version      2.6.0
+// @description  Recupera el audio de los VODs muteados mientras Twitch lo conserva, puede guardarlo comprimido en el navegador para cuando ya no esté, marca cada tramo en la barra (verde, verde amarillento o rojo), evita los anuncios de directos y VODs tiene un modo incógnito para el chat de los directos y un buscador de VODs no publicados (botón de la claqueta) con su propio reproductor y descarga. Todo se maneja desde un botón en la barra superior de Twitch.
 // @match        https://www.twitch.tv/*
 // @run-at       document-start
 // @grant        none
@@ -28,6 +28,9 @@
     sugerirCalidad: true,     // avisar si en otra calidad hay más audio
     sondeosALaVez: 6,         // comprobaciones simultáneas al abrir un VOD
     kbpsGuardado: 32,         // calidad del audio guardado (Opus mono): 32 kbps ≈ 14 MB por hora
+    ocultosHoras: 12,         // VODs no publicados: horas hacia atrás desde el primer clip en las que buscar el inicio
+    ocultosDias: 70,          // no se buscan directos más antiguos (Twitch ya los ha borrado)
+    ocultosALaVez: 120,       // comprobaciones a la vez al buscar (unas 300 por segundo)
     debug: false,
   };
 
@@ -44,6 +47,9 @@
   const ajustesWorker = () => ({
     guardar: !!AJUSTES.guardarAudio, anunciosDirectos: !!AJUSTES.anunciosDirectos, anunciosVods: !!AJUSTES.anunciosVods,
   });
+
+  // Pestaña del reproductor de VODs no publicados: solo eso, nada del resto del script.
+  if (location.pathname === '/robots.txt' && location.hash.startsWith('#tvsm-vod=')) { reproductorOculto(); return; }
 
   // Canal propio de esta pestaña, para que dos pestañas de Twitch no se mezclen.
   const CANAL = 'tvsm-' + Math.random().toString(36).slice(2);
@@ -126,8 +132,24 @@
     '.tvsm-circulo::before{content:"";position:absolute;inset:0;border-radius:50%;border:3px solid rgba(255,255,255,.15);' +
       'border-top-color:' + CONFIG.colorGuardado[0] + ';animation:tvsm-gira .9s linear infinite}',
     '#tvsm-panel .tvsm-circulo{width:26px;height:26px;font-size:8px}',
-    '#tvsm-panel .tvsm-circulo::before{border-width:2px}'
+    '#tvsm-panel .tvsm-circulo::before{border-width:2px}',
+    // Buscador de VODs no publicados (mismo aspecto que el menú, algo más ancho).
+    '#tvsm-ocultos{width:430px}',
+    '#tvsm-ocultos .tvsm-oc-buscar{display:flex;gap:6px;margin:4px 0 8px}',
+    '#tvsm-ocultos .tvsm-oc-buscar input{flex:1;min-width:0;font:inherit;color:inherit;background:var(--color-background-input,rgba(0,0,0,.25));' +
+      'border:1px solid var(--color-border-input,rgba(255,255,255,.2));border-radius:4px;padding:4px 8px}',
+    '#tvsm-ocultos .tvsm-oc-lista{max-height:50vh;overflow:auto}',
+    '#tvsm-ocultos .tvsm-oc-error{color:#ff8a80;margin:2px 0}',
+    '#tvsm-ocultos i{font-style:normal;font-size:11px;font-weight:700;padding:0 5px;border-radius:3px;margin-right:2px}',
+    '#tvsm-ocultos .tvsm-oc-pub{background:rgba(0,214,120,.2);color:rgb(0,214,120)}',
+    '#tvsm-ocultos .tvsm-oc-oc{background:rgba(145,71,255,.3);color:#bf94ff}',
+    '#tvsm-ocultos .tvsm-oc-dir{background:rgba(235,4,0,.3);color:#ff8a80}'
   );
+  // El botón de la claqueta y su panel usan los mismos estilos que el del altavoz y el menú.
+  for (const r of css.slice()) {
+    if (r.includes('#tvsm-panel')) css.push(r.split('#tvsm-panel').join('#tvsm-ocultos'));
+    if (r.startsWith('#tvsm-boton{') || r.startsWith('#tvsm-boton:hover')) css.push(r.split('#tvsm-boton').join('#tvsm-claqueta'));
+  }
   const estilo = document.createElement('style');
   estilo.id = 'tvsm-css';
   estilo.textContent = css.join('\n');
@@ -2156,7 +2178,7 @@
   const panelAbierto = () => !!(panel && panel.isConnected);
 
   function montarBoton() {
-    if (document.getElementById('tvsm-boton')) return;
+    if (document.getElementById('tvsm-boton')) return montarClaqueta();
     const grupo = document.querySelector('.top-nav__menu > div:last-child');
     if (!grupo) return;
     const b = el('button', {
@@ -2165,6 +2187,7 @@
     }, icono());
     grupo.insertBefore(b, grupo.firstChild);
     marcarBoton();
+    montarClaqueta();
   }
   // Marca en <html> para el CSS de los anuncios en recuadro (según sea directo o VOD).
   function marcarRaiz() {
@@ -2189,6 +2212,7 @@
     if (b) b.setAttribute('aria-expanded', 'false');
   }
   function abrirPanel() {
+    if (panelOcAbierto()) cerrarPanelOc();
     const b = document.getElementById('tvsm-boton');
     panel = el('div', { id: 'tvsm-panel', role: 'dialog', 'aria-label': 'Audio de VODs y anuncios', onclick: (e) => e.stopPropagation() });
     document.body.append(panel);
@@ -2200,8 +2224,12 @@
     } else { panel.style.top = '56px'; panel.style.right = '8px'; }
     pintarPanel();
   }
-  document.addEventListener('click', () => { if (panelAbierto()) cerrarPanel(); });
-  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && panelAbierto()) cerrarPanel(); });
+  document.addEventListener('click', () => { if (panelAbierto()) cerrarPanel(); if (panelOcAbierto()) cerrarPanelOc(); });
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    if (panelAbierto()) cerrarPanel();
+    if (panelOcAbierto()) cerrarPanelOc();
+  });
 
   const mb = (b) => (b / 1048576).toFixed(b < 10485760 ? 1 : 0).replace('.', ',') + ' MB';
   function hace(ms) {
@@ -2342,6 +2370,629 @@
     c.insertBefore(d, c.firstChild); // encima del de "Guardando…", si está
     setTimeout(() => { d.style.opacity = '0'; }, 6500);
     setTimeout(() => d.remove(), 7000);
+  }
+
+  // ───────────── 9. VODs no publicados (botón de la claqueta) ─────────────
+  // Twitch graba cada directo en una carpeta de su CDN, aunque el VOD no se publique:
+  //   https://<dominio>.cloudfront.net/<sha1(canal_id_inicio)[0..20]>_<canal>_<id>_<inicio>/<calidad>/index-dvr.m3u8
+  // y la conserva unas semanas. De los directos no publicados, Twitch solo deja ver
+  // el ID (en los clips que alguien hizo), no la hora exacta de inicio (en segundos),
+  // así que se prueba segundo a segundo hacia atrás desde el primer clip.
+  // Todo lo de esta sección son funciones: el reproductor (pestaña aparte) las usa
+  // antes de que se ejecute el resto del script.
+  function ocDominiosBase() {
+    return ['d2vi6trrdongqn', 'd2nvs31859zcd8', 'd3stzm2eumvgb4', 'd1m7jfoe9zdc1j', 'd3fi1amfgojobc', 'dgeft87wbj63p', 'd3vd9lfkzbru3h'];
+  }
+  function ocCalidades() {
+    return [['chunked', 'Original'], ['1080p60', '1080p60'], ['1080p30', '1080p'], ['720p60', '720p60'], ['720p30', '720p'],
+      ['480p30', '480p'], ['360p30', '360p'], ['160p30', '160p'], ['audio_only', 'Solo audio']];
+  }
+  async function ocSha1(s) {
+    const h = new Uint8Array(await crypto.subtle.digest('SHA-1', new TextEncoder().encode(s)));
+    return Array.from(h, (x) => x.toString(16).padStart(2, '0')).join('');
+  }
+  async function ocCarpeta(canal, id, ep) {
+    return (await ocSha1(canal + '_' + id + '_' + ep)).slice(0, 20) + '_' + canal + '_' + id + '_' + ep;
+  }
+  function ocTotal(lista) {
+    const m = /#EXT-X-TWITCH-TOTAL-SECS:([\d.]+)/.exec(lista);
+    if (m) return parseFloat(m[1]);
+    let t = 0;
+    for (const l of lista.split('\n')) if (l.startsWith('#EXTINF:')) t += parseFloat(l.slice(8)) || 0;
+    return t;
+  }
+  function ocHms(s) {
+    s = Math.max(0, Math.floor(s || 0));
+    const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60, x = s % 60;
+    return (h ? h + ':' + String(m).padStart(2, '0') : m) + ':' + String(x).padStart(2, '0');
+  }
+  function ocDuracion(s) {
+    const h = Math.floor(s / 3600), m = Math.round((s % 3600) / 60);
+    return h ? h + ' h ' + m + ' min' : m + ' min';
+  }
+  function ocFecha(seg, conHora) {
+    const o = { weekday: 'short', day: 'numeric', month: 'short' };
+    if (conHora !== false) { o.hour = '2-digit'; o.minute = '2-digit'; }
+    return new Date(seg * 1000).toLocaleString('es-ES', o);
+  }
+  function ocLeerHms(t) {
+    const p = String(t).trim().split(':').map(Number);
+    if (!p.length || p.some((x) => !isFinite(x))) return NaN;
+    return p.reduce((s, x) => s * 60 + x, 0);
+  }
+  // URL de la carpeta a partir de la de un VOD publicado (miniaturas de la barra).
+  function ocDeVideo(url) {
+    const m = /\/\/([^./]+)\.cloudfront\.net\/([0-9a-f]{20}_(.+)_(\d+)_(\d+))\//.exec(url || '');
+    return m ? { dom: m[1], dir: m[2], id: m[4], inicio: +m[5] } : null;
+  }
+
+  // ── Búsqueda ──
+  const oc = { login: '', nombre: '', items: [], doms: [], buscando: false, ctrl: null, estado: '', error: '' };
+
+  async function ocGql(query, variables) {
+    const r = await fetch('https://gql.twitch.tv/gql', {
+      method: 'POST', headers: { 'Client-ID': 'kimne78kx3ncx6brgo4mv6wki5h1ko' }, body: JSON.stringify({ query, variables }),
+    });
+    const j = await r.json();
+    if (!j.data) throw new Error((j.errors && j.errors[0] && j.errors[0].message) || 'Twitch no respondió');
+    return j.data;
+  }
+  function ocGuardados() {
+    try { return JSON.parse(localStorage.getItem('tvsm-ocultos') || '{}'); } catch (e) { return {}; }
+  }
+  function ocGuardar() {
+    const todo = ocGuardados();
+    const c = {};
+    for (const it of oc.items) {
+      if (it.tipo !== 'oculto') continue;
+      if (it.estado === 'hallado') c[it.id] = { e: it.inicio, d: it.dom, t: Math.round(it.total) };
+      else if (it.hasta.p <= it.cota || it.hasta.r <= it.cota) c[it.id] = { h: it.hasta, c: it.cota };
+    }
+    todo[oc.login] = c;
+    try { localStorage.setItem('tvsm-ocultos', JSON.stringify(todo)); } catch (e) {}
+  }
+
+  // Lo que Twitch dice del canal: VODs publicados, directo actual, último directo y clips.
+  async function ocDatosCanal(login) {
+    const d = await ocGql(`query($l:String!){ user(login:$l){ login displayName
+      stream{ id createdAt title }
+      lastBroadcast{ id startedAt title game{ displayName } }
+      videos(first:100, type:ARCHIVE, sort:TIME){ edges{ node{ id title createdAt lengthSeconds seekPreviewsURL game{ displayName } } } } } }`, { l: login });
+    if (!d.user) throw new Error('No existe el canal «' + login + '»');
+    const clips = [];
+    for (const [periodo, paginas] of [['LAST_MONTH', 10], ['ALL_TIME', 3]]) {
+      let tras = null;
+      for (let i = 0; i < paginas; i++) {
+        const c = await ocGql(`query($l:String!,$p:ClipsPeriod,$a:Cursor){ user(login:$l){ clips(first:100, after:$a, criteria:{period:$p}){
+          edges{ cursor node{ title createdAt durationSeconds broadcast{ id } game{ displayName } } } pageInfo{ hasNextPage } } } }`,
+        { l: login, p: periodo, a: tras }).catch(() => null);
+        const cs = c && c.user && c.user.clips;
+        if (!cs) break;
+        for (const e of cs.edges) clips.push(e.node);
+        if (!cs.pageInfo.hasNextPage || !cs.edges.length) break;
+        tras = cs.edges[cs.edges.length - 1].cursor;
+      }
+    }
+    return { user: d.user, clips };
+  }
+  // Dominios del CDN que Twitch usa ahora (salen de VODs recientes de canales grandes).
+  async function ocDominiosActuales(propios) {
+    const vistos = new Map();
+    const sumar = (url) => { const x = ocDeVideo(url); if (x) vistos.set(x.dom, (vistos.get(x.dom) || 0) + 1); };
+    propios.forEach(sumar);
+    try {
+      const d = await ocGql(`query{ users(logins:["jynxzi","kaicenat","xqc","ibai","zeling","hasanabi","caseoh_","auronplay"]){
+        videos(first:10, type:ARCHIVE){ edges{ node{ seekPreviewsURL } } } } }`);
+      for (const u of d.users || []) for (const e of (u && u.videos && u.videos.edges) || []) sumar(e.node.seekPreviewsURL);
+    } catch (e) {}
+    const lista = [...vistos.keys()].sort((a, b) => vistos.get(b) - vistos.get(a));
+    for (const x of ocDominiosBase()) if (!lista.includes(x)) lista.push(x);
+    return lista;
+  }
+
+  async function ocBuscar(entrada) {
+    const login = String(entrada || '').trim().toLowerCase().replace(/^.*twitch\.tv\//, '').replace(/^@/, '').split(/[/?#\s]/)[0];
+    if (!/^[a-z0-9_]{2,25}$/.test(login)) { oc.error = 'Escribe el nombre del canal, por ejemplo: ibai'; ocPintar(); return; }
+    ocDetener();
+    Object.assign(oc, { login, nombre: login, items: [], buscando: true, error: '', estado: 'Buscando los directos de ' + login + '…' });
+    const ctrl = oc.ctrl = new AbortController();
+    ocPintar();
+    try {
+      const { user, clips } = await ocDatosCanal(login);
+      if (ctrl.signal.aborted) return;
+      oc.nombre = user.displayName || login;
+      const items = new Map();
+      const ahora = Date.now() / 1000;
+      const videos = user.videos.edges.map((e) => e.node);
+      for (const v of videos) {
+        const x = ocDeVideo(v.seekPreviewsURL);
+        const id = x ? x.id : 'v' + v.id;
+        items.set(id, { id, tipo: 'publico', videoId: v.id, titulo: v.title, juego: v.game && v.game.displayName,
+          inicio: x ? x.inicio : Date.parse(v.createdAt) / 1000, total: v.lengthSeconds });
+      }
+      // Directos de los clips que no están entre los VODs publicados.
+      for (const c of clips) {
+        const id = c.broadcast && c.broadcast.id;
+        if (!id || (items.has(id) && items.get(id).tipo === 'publico')) continue;
+        const t = Date.parse(c.createdAt) / 1000;
+        const it = items.get(id) || { id, tipo: 'oculto', cota: t, clips: 0, titulo: '', juegos: new Set() };
+        it.clips++;
+        if (t <= it.cota) { it.cota = t; it.clip = c.title; }
+        if (c.game && c.game.displayName) it.juegos.add(c.game.displayName);
+        items.set(id, it);
+      }
+      // El último directo: Twitch da su ID y, en «startedAt», más o menos la hora a la que terminó.
+      const ult = user.lastBroadcast;
+      if (ult && ult.id && !(items.get(ult.id) && items.get(ult.id).tipo === 'publico')) {
+        const fin = Date.parse(ult.startedAt) / 1000 || ahora;
+        const it = items.get(ult.id) || { id: ult.id, tipo: 'oculto', cota: fin, clips: 0, juegos: new Set() };
+        it.titulo = ult.title || it.titulo;
+        if (ult.game && ult.game.displayName) it.juegos.add(ult.game.displayName);
+        items.set(ult.id, it);
+      }
+      if (user.stream && user.stream.id) {
+        const it = items.get(user.stream.id) || { id: user.stream.id };
+        Object.assign(it, { tipo: 'directo', titulo: user.stream.title, inicio: Date.parse(user.stream.createdAt) / 1000 });
+        items.set(user.stream.id, it);
+      }
+      const guardados = ocGuardados()[login] || {};
+      for (const it of items.values()) {
+        if (it.tipo !== 'oculto') continue;
+        it.juego = [...it.juegos].slice(0, 2).join(', ');
+        const g = guardados[it.id];
+        if (g && g.e) Object.assign(it, { estado: 'hallado', inicio: g.e, dom: g.d, total: g.t });
+        else {
+          // Último segundo ya probado, en los dominios principales (p) y en el resto (r).
+          it.hasta = g && g.h && typeof g.h === 'object' && g.c === it.cota ? g.h : { p: it.cota + 1, r: it.cota + 1 };
+          const fin = it.cota - CONFIG.ocultosHoras * 3600;
+          it.estado = ahora - it.cota > CONFIG.ocultosDias * 86400 ? 'antiguo' : it.hasta.p <= fin && it.hasta.r <= fin ? 'no' : 'cola';
+        }
+      }
+      oc.items = [...items.values()].sort((a, b) => (b.inicio || b.cota) - (a.inicio || a.cota));
+      oc.doms = await ocDominiosActuales(videos.map((v) => v.seekPreviewsURL));
+      ocPintar();
+      await ocBuscarOcultos(ctrl);
+    } catch (e) {
+      if (!ctrl.signal.aborted) oc.error = 'No se pudo buscar: ' + (e && e.message || e);
+    } finally {
+      if (oc.ctrl === ctrl) { oc.buscando = false; oc.ctrl = null; }
+      ocPintar();
+    }
+  }
+  function ocDetener() {
+    if (oc.ctrl) oc.ctrl.abort();
+    oc.ctrl = null;
+    oc.buscando = false;
+    for (const it of oc.items) if (it.estado === 'buscando') it.estado = 'cola';
+  }
+
+  // Se busca por horas y por turnos: primero la hora anterior al primer clip de
+  // cada directo (lo normal es que empezara ahí), luego la siguiente, etc. Y
+  // primero en los 3 dominios que más usa Twitch, que es donde suelen estar.
+  async function ocBuscarOcultos(ctrl) {
+    const quedan = () => oc.items.filter((it) => it.tipo === 'oculto' && it.estado === 'cola');
+    const total = quedan().length;
+    const grupos = { p: oc.doms.slice(0, 3), r: oc.doms.slice(3) };
+    const fases = [['p', 1, 3], ['r', 1, 3], ['p', 4, CONFIG.ocultosHoras], ['r', 4, CONFIG.ocultosHoras]];
+    for (const [g, h1, h2] of fases) {
+      if (!grupos[g].length) continue;
+      for (let hora = h1; hora <= h2; hora++) {
+        for (const it of quedan()) {
+          if (ctrl.signal.aborted) return;
+          const tope = it.cota - hora * 3600;
+          if (it.hasta[g] <= tope) continue;
+          const hechos = oc.items.filter((x) => x.tipo === 'oculto' && x.estado === 'hallado').length;
+          oc.estado = 'Buscando ' + total + (total === 1 ? ' directo no publicado' : ' directos no publicados') +
+            (hechos ? ' (' + hechos + ' encontrados)' : '') + '. Puede tardar unos minutos.';
+          it.estado = 'buscando';
+          ocPintar();
+          await ocBuscarTramo(it, g, grupos[g], tope, ctrl.signal);
+          if (it.estado === 'buscando') it.estado = 'cola';
+          ocGuardar();
+          ocPintar();
+        }
+      }
+    }
+    if (ctrl.signal.aborted) return;
+    for (const it of quedan()) it.estado = 'no';
+    ocGuardar();
+    const hallados = oc.items.filter((x) => x.tipo === 'oculto' && x.estado === 'hallado').length;
+    const ocultos = oc.items.filter((x) => x.tipo === 'oculto').length;
+    oc.estado = ocultos ? 'Búsqueda terminada: ' + hallados + ' de ' + ocultos + ' directos no publicados recuperados.'
+      : 'Búsqueda terminada: no hay directos sin publicar en los clips del canal.';
+  }
+
+  async function ocBuscarTramo(it, g, doms, tope, signal) {
+    let siguiente = it.hasta[g] - 1;
+    let fallos = 0;
+    const aLaVez = Math.max(1, Math.round(CONFIG.ocultosALaVez / doms.length));
+    const obrero = async () => {
+      while (it.estado === 'buscando' && !signal.aborted) {
+        const ep = siguiente;
+        if (ep < tope) return;
+        siguiente--;
+        const dir = await ocCarpeta(oc.login, it.id, ep);
+        let errores = 0;
+        await Promise.all(doms.map(async (d) => {
+          try {
+            const r = await fetch('https://' + d + '.cloudfront.net/' + dir + '/chunked/index-dvr.m3u8', { signal });
+            if (!r.ok) return;
+            const t = await r.text();
+            if (!t.startsWith('#EXTM3U') || it.estado === 'hallado') return;
+            Object.assign(it, { estado: 'hallado', inicio: ep, dom: d, total: ocTotal(t) });
+          } catch (e) { errores++; }
+        }));
+        if (errores === doms.length && !signal.aborted) {
+          // Sin conexión o Twitch frenando: se repite este segundo un poco más tarde.
+          if (++fallos > 30) { it.estado = 'cola'; return; }
+          siguiente = Math.max(siguiente, ep);
+          await new Promise((r) => setTimeout(r, 1000));
+        }
+        if (it.hasta[g] > ep + aLaVez) { it.hasta[g] = ep + aLaVez; ocPintar(); }
+      }
+    };
+    await Promise.all(Array.from({ length: aLaVez }, obrero));
+    if (it.estado === 'buscando') it.hasta[g] = signal.aborted ? Math.min(it.hasta[g], siguiente + aLaVez) : tope;
+  }
+
+  // ── Panel ──
+  let panelOc = null;
+  const panelOcAbierto = () => !!(panelOc && panelOc.isConnected);
+  function iconoClaqueta() {
+    const s = document.createElementNS(SVGNS, 'svg');
+    for (const [k, v] of [['width', '20'], ['height', '20'], ['viewBox', '0 0 24 24'], ['fill', 'none'], ['stroke', 'currentColor'],
+      ['stroke-width', '2'], ['stroke-linecap', 'round'], ['stroke-linejoin', 'round']]) s.setAttribute(k, v);
+    // Claqueta de cine: la tabla de abajo y el brazo de arriba, abierto, con sus rayas.
+    for (const d of ['M3 11h18v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z', 'M3 11 2.1 8.6a2 2 0 0 1 1.3-2.5l13.5-4a2 2 0 0 1 2.5 1.3L20.2 6',
+      'm6.2 5.3 3.1 3.9', 'm12.4 3.4 3.1 4']) {
+      const p = document.createElementNS(SVGNS, 'path');
+      p.setAttribute('d', d);
+      s.append(p);
+    }
+    return s;
+  }
+  function montarClaqueta() {
+    if (document.getElementById('tvsm-claqueta')) return;
+    const b0 = document.getElementById('tvsm-boton');
+    if (!b0) return;
+    const b = el('button', {
+      id: 'tvsm-claqueta', type: 'button', title: 'VODs no publicados', 'aria-label': 'VODs no publicados', 'aria-expanded': 'false',
+      onclick: (e) => { e.stopPropagation(); panelOcAbierto() ? cerrarPanelOc() : abrirPanelOc(); },
+    }, iconoClaqueta());
+    b0.after(b);
+  }
+  function cerrarPanelOc() {
+    if (panelOc) panelOc.remove();
+    panelOc = null;
+    const b = document.getElementById('tvsm-claqueta');
+    if (b) b.setAttribute('aria-expanded', 'false');
+  }
+  function abrirPanelOc() {
+    if (panelAbierto()) cerrarPanel();
+    const b = document.getElementById('tvsm-claqueta');
+    const entrada = el('input', {
+      type: 'text', placeholder: 'Nombre del canal', spellcheck: false, autocomplete: 'off',
+      value: oc.login || (/^\/([a-z0-9_]{2,25})(?:\/|$)/i.exec(location.pathname) || [])[1] || '',
+      onkeydown: (e) => { if (e.key === 'Enter') ocBuscar(entrada.value); },
+    });
+    panelOc = el('div', { id: 'tvsm-ocultos', role: 'dialog', 'aria-label': 'VODs no publicados', onclick: (e) => e.stopPropagation() }, [
+      el('h3', {}, 'VODs no publicados'),
+      el('div', { className: 'tvsm-oc-buscar' }, [entrada, el('button', { className: 'tvsm-oc-accion' })]),
+      el('div', { className: 'tvsm-oc-estado' }),
+      el('div', { className: 'tvsm-oc-lista' }),
+      el('p', { className: 'tvsm-nota' }, 'Busca los directos de los últimos ' + CONFIG.ocultosDias + ' días. Los no publicados ' +
+        'solo aparecen si alguien hizo un clip de ese directo. El chat no se puede recuperar.'),
+    ]);
+    document.body.append(panelOc);
+    if (b) {
+      b.setAttribute('aria-expanded', 'true');
+      const r = b.getBoundingClientRect();
+      panelOc.style.top = (r.bottom + 6) + 'px';
+      panelOc.style.right = Math.max(8, window.innerWidth - r.right) + 'px';
+    } else { panelOc.style.top = '56px'; panelOc.style.right = '8px'; }
+    ocDibujar();
+    entrada.focus();
+  }
+  let ocPendiente = false;
+  function ocPintar() {
+    if (ocPendiente) return;
+    ocPendiente = true;
+    setTimeout(() => { ocPendiente = false; ocDibujar(); }, 250);
+  }
+  function ocDibujar() {
+    if (!panelOcAbierto()) return;
+    const accion = panelOc.querySelector('.tvsm-oc-accion');
+    accion.textContent = oc.buscando ? 'Detener' : 'Buscar';
+    accion.className = 'tvsm-oc-accion' + (oc.buscando ? ' tvsm-peligro' : '');
+    accion.onclick = () => {
+      if (!oc.buscando) return ocBuscar(panelOc.querySelector('.tvsm-oc-buscar input').value);
+      ocDetener();
+      oc.estado = 'Búsqueda detenida. Pulsa Buscar para seguir donde se quedó.';
+      ocGuardar();
+      ocDibujar();
+    };
+    panelOc.querySelector('.tvsm-oc-estado').replaceChildren(
+      oc.error ? el('p', { className: 'tvsm-oc-error' }, oc.error) : oc.estado ? el('p', { className: 'tvsm-nota' }, oc.estado) : '');
+    panelOc.querySelector('.tvsm-oc-lista').replaceChildren(...oc.items.map(ocFila));
+  }
+  function ocFila(it) {
+    const cuando = it.inicio ? ocFecha(it.inicio) : 'Antes del ' + ocFecha(it.cota);
+    const dur = it.total ? ' · ' + ocDuracion(it.total) : '';
+    const titulo = it.titulo || (it.clip ? 'Clip: ' + it.clip : 'Sin título');
+    let etiqueta, clase, nota = it.juego || '', boton = null;
+    if (it.tipo === 'publico') {
+      etiqueta = 'Público'; clase = 'pub';
+      boton = el('a', { className: 'tvsm-btn', href: '/videos/' + it.videoId, target: '_blank', rel: 'noopener' }, 'Ver en Twitch');
+    } else if (it.tipo === 'directo') {
+      etiqueta = 'En directo'; clase = 'dir';
+      boton = el('a', { className: 'tvsm-btn', href: '/' + oc.login, target: '_blank', rel: 'noopener' }, 'Ver en Twitch');
+    } else {
+      etiqueta = 'No publicado'; clase = 'oc';
+      if (it.estado === 'hallado') boton = el('button', { onclick: () => ocAbrir(it) }, 'Ver');
+      const hasta = it.hasta && it.hasta.p <= it.cota ? ' (probado hasta las ' + new Date(Math.min(it.hasta.p, it.hasta.r) * 1000).toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' }) + ')' : '';
+      nota = it.estado === 'hallado' ? 'Recuperado' + (nota ? ' · ' + nota : '')
+        : it.estado === 'buscando' ? 'Buscando el inicio…' + hasta
+        : it.estado === 'cola' ? (oc.buscando ? 'En cola' : 'Sin buscar') + hasta
+        : it.estado === 'antiguo' ? 'Más de ' + CONFIG.ocultosDias + ' días: Twitch ya lo habrá borrado'
+        : 'No encontrado: ya está borrado o empezó más de ' + CONFIG.ocultosHoras + ' h antes del primer clip';
+    }
+    return el('div', { className: 'tvsm-item' }, [
+      el('div', {}, [
+        el('b', {}, [el('i', { className: 'tvsm-oc-' + clase }, etiqueta), ' ' + cuando + dur]),
+        el('span', { title: titulo }, titulo),
+        nota ? el('small', {}, nota) : null,
+      ]),
+      it.estado === 'buscando' ? el('span', { className: 'tvsm-circulo', 'aria-hidden': 'true' }) : boton,
+    ]);
+  }
+  function ocAbrir(it) {
+    const datos = { c: oc.login, n: oc.nombre, i: it.id, e: it.inicio, d: it.dom, t: it.titulo || '', g: it.juego || '' };
+    window.open('https://www.twitch.tv/robots.txt#tvsm-vod=' + encodeURIComponent(JSON.stringify(datos)), '_blank', 'noopener');
+  }
+
+  // ── Reproductor (pestaña aparte) ──
+  // Se abre en twitch.tv/robots.txt, una página de texto sin la web de Twitch:
+  // el script la cambia por su propio reproductor (hls.js, de jsDelivr, comprobado
+  // con su huella para que no se pueda colar otro código).
+  async function ocCargarHls() {
+    if (window.Hls) return window.Hls;
+    const r = await fetch('https://cdn.jsdelivr.net/npm/hls.js@1.7.5/dist/hls.min.js');
+    if (!r.ok) throw new Error('no se pudo descargar el reproductor (hls.js)');
+    const datos = await r.arrayBuffer();
+    const huella = btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.digest('SHA-256', datos))));
+    if (huella !== 'maQwL8IULTbCIas0qIoIBO/h9GcLRCDajipxL0932Fo=') throw new Error('el reproductor descargado no es el esperado');
+    (0, eval)(new TextDecoder().decode(datos));
+    if (!window.Hls || !window.Hls.isSupported()) throw new Error('este navegador no puede reproducir el vídeo');
+    return window.Hls;
+  }
+  function ocSegmentos(lista, base) {
+    const segs = [];
+    let dur = 0, t = 0;
+    for (let l of lista.split('\n')) {
+      l = l.trim();
+      if (l.startsWith('#EXTINF:')) dur = parseFloat(l.slice(8)) || 0;
+      else if (l && !l.startsWith('#')) { segs.push({ url: base + l.replace('-unmuted', '-muted'), ini: t, dur }); t += dur; }
+    }
+    return segs;
+  }
+  // La lista de Twitch es de tipo «evento» (como un directo): se marca como VOD
+  // cerrado para poder moverse por todo el vídeo, y cada trozo con su dirección completa.
+  function ocListaHls(lista, base) {
+    const out = [];
+    for (let l of lista.split('\n')) {
+      l = l.trim();
+      if (!l || l === '#EXT-X-ENDLIST') continue;
+      if (l.startsWith('#EXT-X-PLAYLIST-TYPE')) l = '#EXT-X-PLAYLIST-TYPE:VOD';
+      else if (!l.startsWith('#')) l = base + l.replace('-unmuted', '-muted');
+      out.push(l);
+    }
+    out.push('#EXT-X-ENDLIST');
+    return out.join('\n');
+  }
+
+  function reproductorOculto() {
+    let p;
+    try { p = JSON.parse(decodeURIComponent(location.hash.slice('#tvsm-vod='.length))); } catch (e) { return; }
+    if (!p || !/^[a-z0-9_]+$/.test(p.c) || !/^\d+$/.test(p.i) || !/^\d+$/.test(String(p.e)) || !/^[a-z0-9]+$/.test(p.d)) return;
+    const iniciar = () => ocMontarReproductor(p).catch((e) => {
+      const caja = document.querySelector('.tvsmr-error');
+      if (caja) caja.textContent = 'No se pudo abrir: ' + (e && e.message || e);
+    });
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', iniciar);
+    else iniciar();
+  }
+
+  async function ocMontarReproductor(p) {
+    const fecha = ocFecha(p.e);
+    document.title = (p.n || p.c) + ' · ' + fecha + ' (no publicado)';
+    const estilo = el('style', {}, [
+      'html,body{margin:0;background:#0e0e10;color:#efeff1;font:14px/1.4 Inter,Roobert,Arial,sans-serif;color-scheme:dark}',
+      '.tvsmr{max-width:1280px;margin:0 auto;padding:16px}',
+      '.tvsmr h1{font-size:18px;margin:0 0 2px}.tvsmr .sub{opacity:.7;margin:0 0 12px;font-size:13px}',
+      '.tvsmr video{display:block;width:100%;aspect-ratio:16/9;background:#000;border-radius:6px}',
+      '.tvsmr .barra{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:10px 0}',
+      '.tvsmr button,.tvsmr select,.tvsmr input{font:inherit;font-size:13px;color:inherit;background:#2f2f35;border:0;border-radius:4px;padding:5px 10px}',
+      '.tvsmr button{cursor:pointer;font-weight:600}.tvsmr button:hover{background:#3d3d44}.tvsmr button.prim{background:#9147ff}',
+      '.tvsmr button.prim:hover{background:#772ce8}.tvsmr input{width:90px}.tvsmr select option{color:#000;background:#fff}',
+      '.tvsmr .hueco{flex:1}.tvsmr .nota{opacity:.7;font-size:12px}.tvsmr .tvsmr-error{color:#ff8a80}',
+      '.tvsmr fieldset{border:1px solid #2f2f35;border-radius:6px;padding:8px 12px;margin:12px 0}.tvsmr legend{opacity:.8;padding:0 4px}',
+      '.tvsmr progress{width:220px;accent-color:#9147ff}',
+    ].join('\n'));
+    document.head.append(estilo);
+    const video = el('video', { controls: true, playsInline: true, preload: 'auto' });
+    const error = el('p', { className: 'tvsmr-error' });
+    const selCal = el('select', { title: 'Calidad' });
+    const selVel = el('select', { title: 'Velocidad' }, [0.5, 0.75, 1, 1.25, 1.5, 2].map((v) => el('option', { value: v, selected: v === 1 }, v + '×')));
+    const reanudar = el('span', { className: 'nota' });
+    const salto = (s) => { video.currentTime = Math.max(0, Math.min(video.duration || 0, video.currentTime + s)); };
+    // Descarga
+    const selBajar = el('select', { title: 'Calidad de la descarga' });
+    const desde = el('input', { value: '0:00', title: 'Desde (h:mm:ss)' });
+    const hasta = el('input', { title: 'Hasta (h:mm:ss)' });
+    const bBajar = el('button', { className: 'prim' }, 'Descargar');
+    const bCancelar = el('button', { hidden: true }, 'Cancelar');
+    const barraBajar = el('progress', { max: 1, value: 0, hidden: true });
+    const textoBajar = el('span', { className: 'nota' });
+    document.body.replaceChildren(el('div', { className: 'tvsmr' }, [
+      el('h1', {}, (p.n || p.c) + ' · ' + fecha),
+      el('p', { className: 'sub' }, [p.t || 'Directo no publicado', p.g ? ' · ' + p.g : '', ' · No publicado en Twitch · sin chat (no se puede recuperar)']),
+      video,
+      el('div', { className: 'barra' }, [
+        el('button', { title: 'Retroceder 10 s (←)', onclick: () => salto(-10) }, '« 10 s'),
+        el('button', { title: 'Avanzar 10 s (→)', onclick: () => salto(10) }, '10 s »'),
+        el('label', {}, ['Calidad ', selCal]),
+        el('label', {}, ['Velocidad ', selVel]),
+        reanudar,
+        el('span', { className: 'hueco' }),
+        el('span', { className: 'nota' }, 'Espacio: pausa · ←/→: 10 s · F: pantalla completa · M: silencio'),
+      ]),
+      error,
+      el('fieldset', {}, [
+        el('legend', {}, 'Descargar el VOD'),
+        el('div', { className: 'barra' }, [
+          el('label', {}, ['Calidad ', selBajar]), el('label', {}, ['Desde ', desde]), el('label', {}, ['Hasta ', hasta]),
+          bBajar, bCancelar, barraBajar, textoBajar,
+        ]),
+        el('p', { className: 'nota' }, 'Se guarda como vídeo .ts (se abre con VLC, el reproductor de Windows y la mayoría de programas). ' +
+          'Para no descargarlo entero, cambia «Desde» y «Hasta».'),
+      ]),
+    ]));
+
+    const base = 'https://' + p.d + '.cloudfront.net/' + await ocCarpeta(p.c, p.i, p.e) + '/';
+    // Qué calidades hay (cada una es una lista aparte en la carpeta).
+    const listas = {};
+    await Promise.all(ocCalidades().map(async ([q]) => {
+      try { const r = await fetch(base + q + '/index-dvr.m3u8'); if (r.ok) { const t = await r.text(); if (t.startsWith('#EXTM3U')) listas[q] = t; } } catch (e) {}
+    }));
+    const cals = ocCalidades().filter(([q]) => listas[q]);
+    if (!cals.length) throw new Error('Twitch ya no tiene este directo');
+    for (const s of [selCal, selBajar]) s.replaceChildren(...cals.map(([q, n]) => el('option', { value: q }, n)));
+    const preferida = localStorage.getItem('tvsm-ocultos-calidad');
+    selCal.value = listas[preferida] ? preferida : cals[0][0];
+    selBajar.value = selCal.value;
+    const total = ocTotal(listas[cals[0][0]]);
+    hasta.value = ocHms(total);
+
+    const Hls = await ocCargarHls();
+    let hls = null, urlLista = null;
+    const clavePos = 'tvsm-pos-' + p.i;
+    function poner(q, pos, jugar) {
+      if (hls) hls.destroy();
+      if (urlLista) URL.revokeObjectURL(urlLista);
+      urlLista = URL.createObjectURL(new Blob([ocListaHls(listas[q], base + q + '/')], { type: 'application/vnd.apple.mpegurl' }));
+      hls = new Hls({ startPosition: pos || 0, maxBufferLength: 60 });
+      hls.on(Hls.Events.MANIFEST_PARSED, () => { if (jugar) video.play().catch(() => {}); });
+      hls.on(Hls.Events.ERROR, (ev, d) => {
+        if (!d.fatal) return;
+        if (d.type === Hls.ErrorTypes.NETWORK_ERROR) hls.startLoad();
+        else if (d.type === Hls.ErrorTypes.MEDIA_ERROR) hls.recoverMediaError();
+        else error.textContent = 'Error del reproductor: ' + d.details;
+      });
+      hls.loadSource(urlLista);
+      hls.attachMedia(video);
+    }
+    const guardada = +localStorage.getItem(clavePos) || 0;
+    const empezar = guardada > 30 && guardada < total - 30 ? guardada : 0;
+    if (empezar) reanudar.textContent = 'Sigues donde lo dejaste (' + ocHms(empezar) + ')';
+    poner(selCal.value, empezar, true);
+    selCal.onchange = () => {
+      try { localStorage.setItem('tvsm-ocultos-calidad', selCal.value); } catch (e) {}
+      poner(selCal.value, video.currentTime, !video.paused);
+    };
+    selVel.onchange = () => { video.playbackRate = +selVel.value; };
+    video.addEventListener('ratechange', () => { selVel.value = String(video.playbackRate); });
+    let ultimaPos = 0;
+    video.addEventListener('timeupdate', () => {
+      if (Math.abs(video.currentTime - ultimaPos) < 5) return;
+      ultimaPos = video.currentTime;
+      try { localStorage.setItem(clavePos, String(Math.floor(ultimaPos))); } catch (e) {}
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.target && /^(INPUT|SELECT|TEXTAREA)$/.test(e.target.tagName) || e.ctrlKey || e.metaKey || e.altKey) return;
+      const k = e.key.toLowerCase();
+      if (k === ' ' || k === 'k') { e.preventDefault(); video.paused ? video.play() : video.pause(); }
+      else if (k === 'arrowleft') { e.preventDefault(); salto(-10); }
+      else if (k === 'arrowright') { e.preventDefault(); salto(10); }
+      else if (k === 'm') video.muted = !video.muted;
+      else if (k === 'f') document.fullscreenElement ? document.exitFullscreen() : video.requestFullscreen().catch(() => {});
+    });
+
+    // ── Descarga: trozo a trozo, en orden, directa al disco si el navegador deja ──
+    let cancelar = null;
+    bCancelar.onclick = () => { if (cancelar) cancelar(); };
+    bBajar.onclick = async () => {
+      const q = selBajar.value, a = ocLeerHms(desde.value), b = ocLeerHms(hasta.value);
+      if (!(a >= 0) || !(b > a)) { textoBajar.textContent = 'Revisa «Desde» y «Hasta» (por ejemplo 1:05:00).'; return; }
+      const segs = ocSegmentos(listas[q], base + q + '/').filter((s) => s.ini + s.dur > a && s.ini < b);
+      if (!segs.length) { textoBajar.textContent = 'No hay vídeo en ese tramo.'; return; }
+      const d = new Date(p.e * 1000), dd = (x) => String(x).padStart(2, '0'); // hora local, como en la pantalla
+      const nombre = (p.c + '_' + d.getFullYear() + '-' + dd(d.getMonth() + 1) + '-' + dd(d.getDate()) + '_' + dd(d.getHours()) + '-' + dd(d.getMinutes()) + '_' + q +
+        (a > 0 || b < total - 1 ? '_' + ocHms(a).replace(/:/g, '-') + '_a_' + ocHms(b).replace(/:/g, '-') : '') + '.ts');
+      let escribir, cerrar, abortar;
+      if (window.showSaveFilePicker) {
+        let h;
+        try { h = await window.showSaveFilePicker({ suggestedName: nombre, types: [{ description: 'Vídeo MPEG-TS', accept: { 'video/mp2t': ['.ts'] } }] }); }
+        catch (e) { return; } // ha cancelado la ventana
+        const w = await h.createWritable();
+        escribir = (x) => w.write(x); cerrar = () => w.close(); abortar = () => w.abort().catch(() => {});
+      } else {
+        const partes = [];
+        escribir = (x) => { partes.push(x); };
+        cerrar = () => {
+          const url = URL.createObjectURL(new Blob(partes, { type: 'video/mp2t' }));
+          const enlace = el('a', { href: url, download: nombre });
+          document.body.append(enlace); enlace.click(); enlace.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 120000);
+        };
+        abortar = () => { partes.length = 0; };
+      }
+      let parado = false;
+      const ctrl = new AbortController();
+      cancelar = () => { parado = true; ctrl.abort(); };
+      bBajar.disabled = selBajar.disabled = true; bCancelar.hidden = barraBajar.hidden = false;
+      const bajar = async (s) => {
+        for (let i = 0; ; i++) {
+          try {
+            let r = await fetch(s.url, { signal: ctrl.signal });
+            if ((r.status === 403 || r.status === 404) && !/-muted\.(ts|mp4)$/.test(s.url)) r = await fetch(s.url.replace(/\.(ts|mp4)$/, '-muted.$1'), { signal: ctrl.signal });
+            if (!r.ok) throw new Error('HTTP ' + r.status);
+            return await r.blob();
+          } catch (e) {
+            if (parado || i >= 4) throw e;
+            await new Promise((ok) => setTimeout(ok, 1000 * (i + 1)));
+          }
+        }
+      };
+      const prom = [];
+      let lanzados = 0, bytes = 0;
+      const t0 = Date.now();
+      try {
+        for (let i = 0; i < segs.length; i++) {
+          while (lanzados < segs.length && lanzados < i + 6) { const j = lanzados++; prom[j] = bajar(segs[j]); prom[j].catch(() => {}); }
+          const x = await prom[i];
+          prom[i] = null;
+          if (parado) throw new Error('cancelada');
+          await escribir(x);
+          bytes += x.size;
+          barraBajar.value = (i + 1) / segs.length;
+          const vel = bytes / Math.max(1, (Date.now() - t0) / 1000);
+          const resta = (segs.length - i - 1) * (bytes / (i + 1)) / vel;
+          textoBajar.textContent = 'Descargando: ' + Math.round((i + 1) / segs.length * 100) + ' % · ' + mbOc(bytes) +
+            ' · quedan ' + (resta > 90 ? Math.round(resta / 60) + ' min' : Math.round(resta) + ' s');
+        }
+        await cerrar();
+        textoBajar.textContent = 'Descarga terminada: ' + nombre + ' (' + mbOc(bytes) + ')';
+      } catch (e) {
+        await abortar();
+        textoBajar.textContent = parado ? 'Descarga cancelada.' : 'La descarga falló: ' + (e && e.message || e) + '. Prueba otra vez.';
+      } finally {
+        cancelar = null;
+        bBajar.disabled = selBajar.disabled = false; bCancelar.hidden = barraBajar.hidden = true;
+      }
+    };
+  }
+  function mbOc(b) {
+    return b >= 1073741824 ? (b / 1073741824).toFixed(2).replace('.', ',') + ' GB' : Math.round(b / 1048576) + ' MB';
   }
 
   // Twitch redibuja la barra a menudo; se repasa cada segundo (es barato).

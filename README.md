@@ -9,10 +9,11 @@ Scripts de Tampermonkey para Twitch:
   - rojo: sin audio.
 - Quitan los anuncios de directos y VODs.
 - Tienen un modo incógnito para el chat.
+- El de PC busca los directos que el streamer no publicó como VOD y los reproduce o descarga.
 
 | Script | Para qué |
 | --- | --- |
-| [`twitch-vod-sin-mute.user.js`](twitch-vod-sin-mute.user.js) | **PC (Edge, Chrome…).** Puede guardar el audio recuperado en el navegador y exportarlo a un archivo. |
+| [`twitch-vod-sin-mute.user.js`](twitch-vod-sin-mute.user.js) | **PC (Edge, Chrome…).** Puede guardar el audio recuperado en el navegador y exportarlo a un archivo. Busca VODs no publicados. |
 | [`twitch-vod-movil.user.js`](twitch-vod-movil.user.js) | **Móvil (Firefox para Android).** Importa el audio exportado desde el PC y hace lo demás, sin guardar nada por su cuenta. |
 
 ## Instalar
@@ -41,6 +42,28 @@ En los VODs, junto al volumen, hay dos botones para retroceder y avanzar (5 segu
 3. En el móvil: menú del altavoz → **Importar audio** → elige el archivo.
 
 Si vuelves a exportar e importar, se añade a lo que ya tenías.
+
+## VODs no publicados (PC)
+
+Algunos streamers no publican sus directos como VOD, pero Twitch los guarda unas semanas en sus servidores.
+
+1. Pulsa el botón de la **claqueta**, al lado del altavoz en la barra superior de Twitch.
+2. Escribe el canal y pulsa **Buscar**. Puedes pulsar **Detener** cuando quieras; si vuelves a buscar, sigue donde se quedó.
+3. La lista marca cada directo como **Público** (se abre en Twitch) o **No publicado**. Los no publicados recuperados tienen el botón **Ver**.
+
+**Ver** abre una pestaña con un reproductor propio:
+
+- pausa, volumen, pantalla completa y barra para moverte por el vídeo;
+- botones y teclas para retroceder o avanzar 10 segundos (← y →);
+- calidad (desde la original hasta solo audio) y velocidad;
+- sigue donde lo dejaste si lo vuelves a abrir;
+- **descargar** el VOD entero o solo un tramo, en la calidad que elijas. Se guarda como vídeo `.ts`, que abren VLC y la mayoría de reproductores.
+
+Límites:
+
+- Twitch no dice cuándo empezó un directo no publicado. El script lo saca de los clips que alguien hizo de ese directo y prueba segundo a segundo hacia atrás desde el primer clip. Sin clips, no aparece. Cada directo puede tardar desde segundos hasta unos minutos.
+- Solo sirve para los últimos ~2 meses: después Twitch los borra.
+- El chat no se puede recuperar.
 
 ## Nota
 
