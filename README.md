@@ -48,8 +48,10 @@ Si vuelves a exportar e importar, se añade a lo que ya tenías.
 Algunos streamers no publican sus directos como VOD, pero Twitch los guarda unas semanas en sus servidores.
 
 1. Pulsa el botón de la **claqueta**, al lado del altavoz en la barra superior de Twitch.
-2. Escribe el canal y pulsa **Buscar**. Puedes pulsar **Detener** cuando quieras; si vuelves a buscar, sigue donde se quedó.
-3. La lista marca cada directo como **Público** (se abre en Twitch) o **No publicado**. Los no publicados recuperados tienen el botón **Ver**.
+2. Escribe el canal y pulsa **Buscar**. En unos segundos sale la lista de sus directos: **Público** (se abre en Twitch) o **No publicado**.
+3. Pulsa **Recuperar** en el no publicado que quieras. El script busca dónde está guardado y, cuando lo encuentra, sale el botón **Ver**.
+   - Si pulsas **Recuperar** en varios, se buscan de uno en uno, por orden. **Quitar** saca uno de la cola.
+   - **Detener** para la búsqueda; si vuelves a pulsar **Recuperar**, sigue donde se quedó. Lo encontrado se recuerda para la próxima vez.
 
 **Ver** abre una pestaña con un reproductor propio:
 
@@ -61,7 +63,7 @@ Algunos streamers no publican sus directos como VOD, pero Twitch los guarda unas
 
 Límites:
 
-- Twitch no dice cuándo empezó un directo no publicado. El script lo saca de los clips que alguien hizo de ese directo y prueba segundo a segundo hacia atrás desde el primer clip. Sin clips, no aparece. Cada directo puede tardar desde segundos hasta unos minutos.
+- Twitch no dice cuándo empezó un directo no publicado. El script lo saca de los clips que alguien hizo de ese directo y prueba segundo a segundo hacia atrás desde el primer clip. Sin clips, no aparece. Cada **Recuperar** puede tardar desde segundos hasta unos minutos.
 - Solo sirve para los últimos ~2 meses: después Twitch los borra.
 - El chat no se puede recuperar.
 

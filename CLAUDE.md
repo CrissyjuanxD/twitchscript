@@ -46,3 +46,4 @@ Lo que se publica en `main` es lo que instala Tampermonkey: no subir ahí nada a
 - Probar en Firefox para Android los botones de retroceder/avanzar y la pregunta al tocar la barra (móvil v1.1.0). Solo se ha probado en Chromium de escritorio, con ratón.
 - Probar en Firefox para Android que tocar el vídeo ya no pausa y solo muestra/oculta la barra (móvil v1.2.0). Probado en Chromium con toque simulado, VOD y directo.
 - Confirmar con la cuenta iniciada que no vuelve el Error #1000 (PC v2.4.1 o posterior).
+- Probar en Edge con Tampermonkey el buscador de VODs no publicados (PC v2.7.0, «Recuperar» uno a uno). Probado inyectado en Chromium sin cuenta. Falta, sobre todo, la descarga con la ventana «Guardar como» y el nombre del archivo en hora local.

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Twitch VOD: tramos muteados en verde/rojo + audio original si existe
 // @namespace    twitch-vod-sin-mute
-// @version      2.6.0
+// @version      2.7.0
 // @description  Recupera el audio de los VODs muteados mientras Twitch lo conserva, puede guardarlo comprimido en el navegador para cuando ya no esté, marca cada tramo en la barra (verde, verde amarillento o rojo), evita los anuncios de directos y VODs tiene un modo incógnito para el chat de los directos y un buscador de VODs no publicados (botón de la claqueta) con su propio reproductor y descarga. Todo se maneja desde un botón en la barra superior de Twitch.
 // @match        https://www.twitch.tv/*
 // @run-at       document-start
@@ -134,7 +134,6 @@
     '#tvsm-panel .tvsm-circulo{width:26px;height:26px;font-size:8px}',
     '#tvsm-panel .tvsm-circulo::before{border-width:2px}',
     // Buscador de VODs no publicados (mismo aspecto que el menú, algo más ancho).
-    '#tvsm-ocultos{width:430px}',
     '#tvsm-ocultos .tvsm-oc-buscar{display:flex;gap:6px;margin:4px 0 8px}',
     '#tvsm-ocultos .tvsm-oc-buscar input{flex:1;min-width:0;font:inherit;color:inherit;background:var(--color-background-input,rgba(0,0,0,.25));' +
       'border:1px solid var(--color-border-input,rgba(255,255,255,.2));border-radius:4px;padding:4px 8px}',
@@ -143,13 +142,17 @@
     '#tvsm-ocultos i{font-style:normal;font-size:11px;font-weight:700;padding:0 5px;border-radius:3px;margin-right:2px}',
     '#tvsm-ocultos .tvsm-oc-pub{background:rgba(0,214,120,.2);color:rgb(0,214,120)}',
     '#tvsm-ocultos .tvsm-oc-oc{background:rgba(145,71,255,.3);color:#bf94ff}',
-    '#tvsm-ocultos .tvsm-oc-dir{background:rgba(235,4,0,.3);color:#ff8a80}'
+    '#tvsm-ocultos .tvsm-oc-dir{background:rgba(235,4,0,.3);color:#ff8a80}',
+    '#tvsm-ocultos .tvsm-item .tvsm-circulo{display:flex;overflow:visible}'
   );
   // El botón de la claqueta y su panel usan los mismos estilos que el del altavoz y el menú.
   for (const r of css.slice()) {
     if (r.includes('#tvsm-panel')) css.push(r.split('#tvsm-panel').join('#tvsm-ocultos'));
     if (r.startsWith('#tvsm-boton{') || r.startsWith('#tvsm-boton:hover')) css.push(r.split('#tvsm-boton').join('#tvsm-claqueta'));
   }
+  // Después de la copia, que trae el ancho del menú y corta todas las líneas. La primera
+  // (etiqueta, fecha y duración) se ve siempre entera; el título sí puede cortarse.
+  css.push('#tvsm-ocultos{width:430px}', '#tvsm-ocultos .tvsm-item b{white-space:normal;overflow:visible}');
   const estilo = document.createElement('style');
   estilo.id = 'tvsm-css';
   estilo.textContent = css.join('\n');
@@ -2410,10 +2413,11 @@
     const h = Math.floor(s / 3600), m = Math.round((s % 3600) / 60);
     return h ? h + ' h ' + m + ' min' : m + ' min';
   }
-  function ocFecha(seg, conHora) {
-    const o = { weekday: 'short', day: 'numeric', month: 'short' };
-    if (conHora !== false) { o.hour = '2-digit'; o.minute = '2-digit'; }
-    return new Date(seg * 1000).toLocaleString('es-ES', o);
+  // «Domingo 20/12/26», en la hora del ordenador.
+  function ocFecha(seg) {
+    const d = new Date(seg * 1000), dd = (x) => String(x).padStart(2, '0');
+    const dia = ['Domingo', 'Lunes', 'Martes', 'Miércoles', 'Jueves', 'Viernes', 'Sábado'][d.getDay()];
+    return dia + ' ' + dd(d.getDate()) + '/' + dd(d.getMonth() + 1) + '/' + dd(d.getFullYear() % 100);
   }
   function ocLeerHms(t) {
     const p = String(t).trim().split(':').map(Number);
@@ -2427,7 +2431,9 @@
   }
 
   // ── Búsqueda ──
-  const oc = { login: '', nombre: '', items: [], doms: [], buscando: false, ctrl: null, estado: '', error: '' };
+  // cargando: pidiendo la lista a Twitch. procesando: buscando el inicio de los que
+  // se pulsó «Recuperar», de uno en uno (actual) y por orden (turno).
+  const oc = { login: '', nombre: '', items: [], doms: [], cargando: false, busqueda: 0, procesando: false, actual: null, turno: 0, estado: '', error: '' };
 
   async function ocGql(query, variables) {
     const r = await fetch('https://gql.twitch.tv/gql', {
@@ -2442,7 +2448,7 @@
   }
   function ocGuardar() {
     const todo = ocGuardados();
-    const c = {};
+    const c = todo[oc.login] || {};
     for (const it of oc.items) {
       if (it.tipo !== 'oculto') continue;
       if (it.estado === 'hallado') c[it.id] = { e: it.inicio, d: it.dom, t: Math.round(it.total) };
@@ -2490,16 +2496,18 @@
     return lista;
   }
 
+  // Lista los directos del canal: solo pregunta a Twitch, así que tarda segundos.
+  // El inicio de un no publicado se busca después, al pulsar «Recuperar» en él.
   async function ocBuscar(entrada) {
     const login = String(entrada || '').trim().toLowerCase().replace(/^.*twitch\.tv\//, '').replace(/^@/, '').split(/[/?#\s]/)[0];
     if (!/^[a-z0-9_]{2,25}$/.test(login)) { oc.error = 'Escribe el nombre del canal, por ejemplo: ibai'; ocPintar(); return; }
     ocDetener();
-    Object.assign(oc, { login, nombre: login, items: [], buscando: true, error: '', estado: 'Buscando los directos de ' + login + '…' });
-    const ctrl = oc.ctrl = new AbortController();
+    const busqueda = ++oc.busqueda;
+    Object.assign(oc, { login, nombre: login, items: [], cargando: true, error: '', estado: 'Buscando los directos de ' + login + '…' });
     ocPintar();
     try {
       const { user, clips } = await ocDatosCanal(login);
-      if (ctrl.signal.aborted) return;
+      if (oc.busqueda !== busqueda) return;
       oc.nombre = user.displayName || login;
       const items = new Map();
       const ahora = Date.now() / 1000;
@@ -2545,61 +2553,86 @@
           // Último segundo ya probado, en los dominios principales (p) y en el resto (r).
           it.hasta = g && g.h && typeof g.h === 'object' && g.c === it.cota ? g.h : { p: it.cota + 1, r: it.cota + 1 };
           const fin = it.cota - CONFIG.ocultosHoras * 3600;
-          it.estado = ahora - it.cota > CONFIG.ocultosDias * 86400 ? 'antiguo' : it.hasta.p <= fin && it.hasta.r <= fin ? 'no' : 'cola';
+          it.estado = ahora - it.cota > CONFIG.ocultosDias * 86400 ? 'antiguo' : it.hasta.p <= fin && it.hasta.r <= fin ? 'no' : 'pendiente';
         }
       }
+      const doms = await ocDominiosActuales(videos.map((v) => v.seekPreviewsURL));
+      if (oc.busqueda !== busqueda) return;
+      oc.doms = doms;
       oc.items = [...items.values()].sort((a, b) => (b.inicio || b.cota) - (a.inicio || a.cota));
-      oc.doms = await ocDominiosActuales(videos.map((v) => v.seekPreviewsURL));
-      ocPintar();
-      await ocBuscarOcultos(ctrl);
+      const ocultos = oc.items.filter((x) => x.tipo === 'oculto' && x.estado !== 'antiguo');
+      const hallados = ocultos.filter((x) => x.estado === 'hallado').length;
+      oc.estado = !ocultos.length ? 'No hay directos sin publicar recientes en los clips del canal.'
+        : ocultos.length + (ocultos.length === 1 ? ' directo no publicado' : ' directos no publicados') +
+          ' de los últimos ' + CONFIG.ocultosDias + ' días' + (hallados ? ' (' + hallados + (hallados === 1 ? ' ya recuperado)' : ' ya recuperados)') : '') +
+          '. Pulsa «Recuperar» en el que quieras ver.';
     } catch (e) {
-      if (!ctrl.signal.aborted) oc.error = 'No se pudo buscar: ' + (e && e.message || e);
+      if (oc.busqueda === busqueda) oc.error = 'No se pudo buscar: ' + (e && e.message || e);
     } finally {
-      if (oc.ctrl === ctrl) { oc.buscando = false; oc.ctrl = null; }
+      if (oc.busqueda === busqueda) oc.cargando = false;
       ocPintar();
     }
   }
+  // Para todo (al buscar otro canal): lo que estaba en cola vuelve a quedar sin buscar.
   function ocDetener() {
-    if (oc.ctrl) oc.ctrl.abort();
-    oc.ctrl = null;
-    oc.buscando = false;
-    for (const it of oc.items) if (it.estado === 'buscando') it.estado = 'cola';
+    for (const it of oc.items) if (it.estado === 'cola' || it.estado === 'buscando') it.estado = 'pendiente';
+    if (oc.actual && oc.actual.ctrl) oc.actual.ctrl.abort();
   }
 
-  // Se busca por horas y por turnos: primero la hora anterior al primer clip de
-  // cada directo (lo normal es que empezara ahí), luego la siguiente, etc. Y
-  // primero en los 3 dominios que más usa Twitch, que es donde suelen estar.
-  async function ocBuscarOcultos(ctrl) {
-    const quedan = () => oc.items.filter((it) => it.tipo === 'oculto' && it.estado === 'cola');
-    const total = quedan().length;
+  // Botón «Recuperar» (o «Reintentar»): el directo pasa a la cola, que se busca de uno en uno.
+  function ocRecuperar(it) {
+    if (it.estado === 'no') it.hasta = { p: it.cota + 1, r: it.cota + 1 };
+    Object.assign(it, { estado: 'cola', turno: ++oc.turno, aviso: '' });
+    ocDibujar();
+    if (!oc.procesando) ocProcesarCola();
+  }
+  // Botón «Quitar» (de la cola) o «Detener» (el que se está buscando). Lo probado se guarda.
+  function ocQuitar(it) {
+    it.estado = 'pendiente';
+    if (it.ctrl) it.ctrl.abort();
+    ocDibujar();
+  }
+  async function ocProcesarCola() {
+    oc.procesando = true;
+    try {
+      for (;;) {
+        const it = oc.items.filter((x) => x.estado === 'cola').sort((a, b) => a.turno - b.turno)[0];
+        if (!it) break;
+        oc.actual = it;
+        await ocBuscarUno(it);
+      }
+    } finally {
+      oc.procesando = false;
+      oc.actual = null;
+      ocPintar();
+    }
+  }
+
+  // Se busca por horas: primero las 3 anteriores al primer clip (lo normal es que
+  // empezara ahí) en los 3 dominios que más usa Twitch, luego esas mismas horas en
+  // el resto de dominios, y después hasta CONFIG.ocultosHoras igual.
+  async function ocBuscarUno(it) {
+    const ctrl = it.ctrl = new AbortController();
     const grupos = { p: oc.doms.slice(0, 3), r: oc.doms.slice(3) };
     const fases = [['p', 1, 3], ['r', 1, 3], ['p', 4, CONFIG.ocultosHoras], ['r', 4, CONFIG.ocultosHoras]];
+    it.estado = 'buscando';
+    ocPintar();
     for (const [g, h1, h2] of fases) {
-      if (!grupos[g].length) continue;
-      for (let hora = h1; hora <= h2; hora++) {
-        for (const it of quedan()) {
-          if (ctrl.signal.aborted) return;
-          const tope = it.cota - hora * 3600;
-          if (it.hasta[g] <= tope) continue;
-          const hechos = oc.items.filter((x) => x.tipo === 'oculto' && x.estado === 'hallado').length;
-          oc.estado = 'Buscando ' + total + (total === 1 ? ' directo no publicado' : ' directos no publicados') +
-            (hechos ? ' (' + hechos + ' encontrados)' : '') + '. Puede tardar unos minutos.';
-          it.estado = 'buscando';
-          ocPintar();
-          await ocBuscarTramo(it, g, grupos[g], tope, ctrl.signal);
-          if (it.estado === 'buscando') it.estado = 'cola';
-          ocGuardar();
-          ocPintar();
-        }
+      for (let hora = h1; hora <= h2 && grupos[g].length; hora++) {
+        if (it.estado !== 'buscando' || ctrl.signal.aborted) break;
+        const tope = it.cota - hora * 3600;
+        if (it.hasta[g] <= tope) continue;
+        it.grupo = g;
+        await ocBuscarTramo(it, g, grupos[g], tope, ctrl.signal);
+        // Si mientras tanto se buscó otro canal, este ya no está en la lista: no se guarda.
+        if (oc.items.includes(it)) ocGuardar();
+        ocPintar();
       }
     }
-    if (ctrl.signal.aborted) return;
-    for (const it of quedan()) it.estado = 'no';
-    ocGuardar();
-    const hallados = oc.items.filter((x) => x.tipo === 'oculto' && x.estado === 'hallado').length;
-    const ocultos = oc.items.filter((x) => x.tipo === 'oculto').length;
-    oc.estado = ocultos ? 'Búsqueda terminada: ' + hallados + ' de ' + ocultos + ' directos no publicados recuperados.'
-      : 'Búsqueda terminada: no hay directos sin publicar en los clips del canal.';
+    if (it.estado === 'buscando') it.estado = ctrl.signal.aborted ? 'pendiente' : 'no';
+    it.ctrl = null;
+    if (oc.items.includes(it)) ocGuardar();
+    ocPintar();
   }
 
   async function ocBuscarTramo(it, g, doms, tope, signal) {
@@ -2624,7 +2657,10 @@
         }));
         if (errores === doms.length && !signal.aborted) {
           // Sin conexión o Twitch frenando: se repite este segundo un poco más tarde.
-          if (++fallos > 30) { it.estado = 'cola'; return; }
+          if (++fallos > 30) {
+            if (it.estado === 'buscando') Object.assign(it, { estado: 'pendiente', aviso: 'Twitch no responde: prueba otra vez en un rato' });
+            return;
+          }
           siguiente = Math.max(siguiente, ep);
           await new Promise((r) => setTimeout(r, 1000));
         }
@@ -2681,7 +2717,8 @@
       el('div', { className: 'tvsm-oc-estado' }),
       el('div', { className: 'tvsm-oc-lista' }),
       el('p', { className: 'tvsm-nota' }, 'Busca los directos de los últimos ' + CONFIG.ocultosDias + ' días. Los no publicados ' +
-        'solo aparecen si alguien hizo un clip de ese directo. El chat no se puede recuperar.'),
+        'solo aparecen si alguien hizo un clip de ese directo. «Recuperar» busca dónde está guardado: de segundos a unos minutos. ' +
+        'El chat no se puede recuperar.'),
     ]);
     document.body.append(panelOc);
     if (b) {
@@ -2702,48 +2739,68 @@
   function ocDibujar() {
     if (!panelOcAbierto()) return;
     const accion = panelOc.querySelector('.tvsm-oc-accion');
-    accion.textContent = oc.buscando ? 'Detener' : 'Buscar';
-    accion.className = 'tvsm-oc-accion' + (oc.buscando ? ' tvsm-peligro' : '');
-    accion.onclick = () => {
-      if (!oc.buscando) return ocBuscar(panelOc.querySelector('.tvsm-oc-buscar input').value);
-      ocDetener();
-      oc.estado = 'Búsqueda detenida. Pulsa Buscar para seguir donde se quedó.';
-      ocGuardar();
-      ocDibujar();
-    };
+    accion.textContent = oc.cargando ? 'Buscando…' : 'Buscar';
+    accion.disabled = oc.cargando;
+    accion.onclick = () => ocBuscar(panelOc.querySelector('.tvsm-oc-buscar input').value);
     panelOc.querySelector('.tvsm-oc-estado').replaceChildren(
       oc.error ? el('p', { className: 'tvsm-oc-error' }, oc.error) : oc.estado ? el('p', { className: 'tvsm-nota' }, oc.estado) : '');
-    panelOc.querySelector('.tvsm-oc-lista').replaceChildren(...oc.items.map(ocFila));
+    // Las filas que no han cambiado no se tocan: así no se pierde un clic mientras se busca.
+    const lista = panelOc.querySelector('.tvsm-oc-lista');
+    const filas = oc.items.map(ocFila);
+    if (filas.length !== lista.children.length || filas.some((f, i) => lista.children[i] !== f)) lista.replaceChildren(...filas);
   }
   function ocFila(it) {
-    const cuando = it.inicio ? ocFecha(it.inicio) : 'Antes del ' + ocFecha(it.cota);
+    const firma = [it.estado, it.inicio, it.total].join('|');
+    if (!it.fila || it.firma !== firma) { it.firma = firma; it.fila = ocFilaNueva(it); }
+    if (it.tipo === 'oculto') {
+      it.filaNota.textContent = ocNota(it);
+    }
+    return it.fila;
+  }
+  function ocFilaNueva(it) {
+    const cuando = ocFecha(it.inicio || it.cota); // sin encontrar: el día del primer clip
     const dur = it.total ? ' · ' + ocDuracion(it.total) : '';
     const titulo = it.titulo || (it.clip ? 'Clip: ' + it.clip : 'Sin título');
-    let etiqueta, clase, nota = it.juego || '', boton = null;
+    const boton = (texto, fn, peligro) => el('button', { className: peligro ? 'tvsm-peligro' : '', onclick: fn }, texto);
+    const nota = el('small', {}, it.juego || '');
+    let etiqueta, clase, extra = [];
+    it.filaNota = nota;
     if (it.tipo === 'publico') {
       etiqueta = 'Público'; clase = 'pub';
-      boton = el('a', { className: 'tvsm-btn', href: '/videos/' + it.videoId, target: '_blank', rel: 'noopener' }, 'Ver en Twitch');
+      extra = [el('a', { className: 'tvsm-btn', href: '/videos/' + it.videoId, target: '_blank', rel: 'noopener' }, 'Ver en Twitch')];
     } else if (it.tipo === 'directo') {
       etiqueta = 'En directo'; clase = 'dir';
-      boton = el('a', { className: 'tvsm-btn', href: '/' + oc.login, target: '_blank', rel: 'noopener' }, 'Ver en Twitch');
+      extra = [el('a', { className: 'tvsm-btn', href: '/' + oc.login, target: '_blank', rel: 'noopener' }, 'Ver en Twitch')];
     } else {
       etiqueta = 'No publicado'; clase = 'oc';
-      if (it.estado === 'hallado') boton = el('button', { onclick: () => ocAbrir(it) }, 'Ver');
-      const hasta = it.hasta && it.hasta.p <= it.cota ? ' (probado hasta las ' + new Date(Math.min(it.hasta.p, it.hasta.r) * 1000).toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' }) + ')' : '';
-      nota = it.estado === 'hallado' ? 'Recuperado' + (nota ? ' · ' + nota : '')
-        : it.estado === 'buscando' ? 'Buscando el inicio…' + hasta
-        : it.estado === 'cola' ? (oc.buscando ? 'En cola' : 'Sin buscar') + hasta
-        : it.estado === 'antiguo' ? 'Más de ' + CONFIG.ocultosDias + ' días: Twitch ya lo habrá borrado'
-        : 'No encontrado: ya está borrado o empezó más de ' + CONFIG.ocultosHoras + ' h antes del primer clip';
+      if (it.estado === 'buscando') {
+        extra = [el('span', { className: 'tvsm-circulo', 'aria-hidden': 'true' }), boton('Detener', () => ocQuitar(it), true)];
+      } else if (it.estado === 'hallado') extra = [boton('Ver', () => ocAbrir(it))];
+      else if (it.estado === 'cola') extra = [boton('Quitar', () => ocQuitar(it))];
+      else if (it.estado === 'pendiente') extra = [boton('Recuperar', () => ocRecuperar(it))];
+      else if (it.estado === 'no') extra = [boton('Reintentar', () => ocRecuperar(it))];
     }
     return el('div', { className: 'tvsm-item' }, [
       el('div', {}, [
         el('b', {}, [el('i', { className: 'tvsm-oc-' + clase }, etiqueta), ' ' + cuando + dur]),
         el('span', { title: titulo }, titulo),
-        nota ? el('small', {}, nota) : null,
+        nota,
       ]),
-      it.estado === 'buscando' ? el('span', { className: 'tvsm-circulo', 'aria-hidden': 'true' }) : boton,
+      ...extra,
     ]);
+  }
+  function ocNota(it) {
+    const juego = it.juego ? ' · ' + it.juego : '';
+    switch (it.estado) {
+      case 'hallado': return 'Recuperado' + juego;
+      case 'buscando': return 'Buscando la hora de inicio…' + (it.grupo ? ' comprobando las ' +
+        new Date(it.hasta[it.grupo] * 1000).toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' }) : '');
+      case 'cola': return 'En cola: se busca cuando acabe el anterior';
+      case 'pendiente': return it.aviso || (it.hasta.p <= it.cota || it.hasta.r <= it.cota
+        ? 'Búsqueda a medias: «Recuperar» sigue donde se quedó' : 'Sin buscar' + juego);
+      case 'antiguo': return 'Más de ' + CONFIG.ocultosDias + ' días: Twitch ya lo habrá borrado';
+      default: return 'No encontrado: ya está borrado o empezó más de ' + CONFIG.ocultosHoras + ' h antes del primer clip';
+    }
   }
   function ocAbrir(it) {
     const datos = { c: oc.login, n: oc.nombre, i: it.id, e: it.inicio, d: it.dom, t: it.titulo || '', g: it.juego || '' };
