@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Twitch VOD: tramos muteados en verde/rojo + audio original si existe
 // @namespace    twitch-vod-sin-mute
-// @version      2.7.0
+// @version      2.8.0
 // @description  Recupera el audio de los VODs muteados mientras Twitch lo conserva, puede guardarlo comprimido en el navegador para cuando ya no esté, marca cada tramo en la barra (verde, verde amarillento o rojo), evita los anuncios de directos y VODs tiene un modo incógnito para el chat de los directos y un buscador de VODs no publicados (botón de la claqueta) con su propio reproductor y descarga. Todo se maneja desde un botón en la barra superior de Twitch.
 // @match        https://www.twitch.tv/*
 // @run-at       document-start
@@ -30,7 +30,7 @@
     kbpsGuardado: 32,         // calidad del audio guardado (Opus mono): 32 kbps ≈ 14 MB por hora
     ocultosHoras: 12,         // VODs no publicados: horas hacia atrás desde el primer clip en las que buscar el inicio
     ocultosDias: 70,          // no se buscan directos más antiguos (Twitch ya los ha borrado)
-    ocultosALaVez: 120,       // comprobaciones a la vez al buscar (unas 300 por segundo)
+    ocultosALaVez: 150,       // comprobaciones a la vez al buscar (el navegador hace unos cientos por segundo)
     debug: false,
   };
 
@@ -2433,7 +2433,11 @@
   // ── Búsqueda ──
   // cargando: pidiendo la lista a Twitch. procesando: buscando el inicio de los que
   // se pulsó «Recuperar», de uno en uno (actual) y por orden (turno).
-  const oc = { login: '', nombre: '', items: [], doms: [], cargando: false, busqueda: 0, procesando: false, actual: null, turno: 0, estado: '', error: '' };
+  // pesos: probabilidad de cada dominio del CDN para el canal. vistos: dominios de los
+  // directos ya encontrados en esta pestaña, por canal (solo en memoria).
+  const oc = { login: '', nombre: '', items: [], pesos: new Map(), vistos: {}, cargando: false, busqueda: 0, procesando: false, actual: null, turno: 0, estado: '', error: '' };
+  // Hasta la v2.7.0 se guardaba aquí lo encontrado. Ya no se guarda nada: se borra.
+  try { localStorage.removeItem('tvsm-ocultos'); } catch (e) {}
 
   async function ocGql(query, variables) {
     const r = await fetch('https://gql.twitch.tv/gql', {
@@ -2443,21 +2447,6 @@
     if (!j.data) throw new Error((j.errors && j.errors[0] && j.errors[0].message) || 'Twitch no respondió');
     return j.data;
   }
-  function ocGuardados() {
-    try { return JSON.parse(localStorage.getItem('tvsm-ocultos') || '{}'); } catch (e) { return {}; }
-  }
-  function ocGuardar() {
-    const todo = ocGuardados();
-    const c = todo[oc.login] || {};
-    for (const it of oc.items) {
-      if (it.tipo !== 'oculto') continue;
-      if (it.estado === 'hallado') c[it.id] = { e: it.inicio, d: it.dom, t: Math.round(it.total) };
-      else if (it.hasta.p <= it.cota || it.hasta.r <= it.cota) c[it.id] = { h: it.hasta, c: it.cota };
-    }
-    todo[oc.login] = c;
-    try { localStorage.setItem('tvsm-ocultos', JSON.stringify(todo)); } catch (e) {}
-  }
-
   // Lo que Twitch dice del canal: VODs publicados, directo actual, último directo y clips.
   async function ocDatosCanal(login) {
     const d = await ocGql(`query($l:String!){ user(login:$l){ login displayName
@@ -2481,19 +2470,29 @@
     }
     return { user: d.user, clips };
   }
-  // Dominios del CDN que Twitch usa ahora (salen de VODs recientes de canales grandes).
-  async function ocDominiosActuales(propios) {
-    const vistos = new Map();
-    const sumar = (url) => { const x = ocDeVideo(url); if (x) vistos.set(x.dom, (vistos.get(x.dom) || 0) + 1); };
-    propios.forEach(sumar);
+  // Cada canal graba casi siempre en el mismo dominio del CDN (a veces en dos, y cambia
+  // con el tiempo). Peso de cada dominio: sobre todo los de sus VODs, más los recientes;
+  // algo los que usa Twitch en general (canales grandes) y un poco todos.
+  async function ocPesosDominios(videos) {
+    const canal = new Map(), general = new Map();
+    const sumar = (m, url, x) => { const v = ocDeVideo(url); if (v) m.set(v.dom, (m.get(v.dom) || 0) + x); };
+    videos.slice().sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)).forEach((v, i) => sumar(canal, v.seekPreviewsURL, 1 / (i + 1)));
     try {
       const d = await ocGql(`query{ users(logins:["jynxzi","kaicenat","xqc","ibai","zeling","hasanabi","caseoh_","auronplay"]){
         videos(first:10, type:ARCHIVE){ edges{ node{ seekPreviewsURL } } } } }`);
-      for (const u of d.users || []) for (const e of (u && u.videos && u.videos.edges) || []) sumar(e.node.seekPreviewsURL);
+      for (const u of d.users || []) for (const e of (u && u.videos && u.videos.edges) || []) sumar(general, e.node.seekPreviewsURL, 1);
     } catch (e) {}
-    const lista = [...vistos.keys()].sort((a, b) => vistos.get(b) - vistos.get(a));
-    for (const x of ocDominiosBase()) if (!lista.includes(x)) lista.push(x);
-    return lista;
+    const parte = (m) => { const t = [...m.values()].reduce((a, b) => a + b, 0); return (d) => (t ? (m.get(d) || 0) / t : 0); };
+    const c = parte(canal), g = parte(general);
+    const doms = [...new Set([...canal.keys(), ...general.keys(), ...ocDominiosBase()])];
+    return new Map(doms.map((d) => [d, (canal.size ? 0.75 * c(d) + 0.2 * g(d) : 0.95 * g(d)) + 0.05 / doms.length]));
+  }
+  // Si en esta pestaña ya apareció algún directo del canal, su dominio pasa a ser el más probable.
+  function ocPesosAhora() {
+    const v = oc.vistos[oc.login];
+    if (!v) return oc.pesos;
+    const t = Object.values(v).reduce((a, b) => a + b, 0);
+    return new Map([...oc.pesos].map(([d, w]) => [d, 0.4 * w + 0.6 * (v[d] || 0) / t]));
   }
 
   // Lista los directos del canal: solo pregunta a Twitch, así que tarda segundos.
@@ -2543,29 +2542,19 @@
         Object.assign(it, { tipo: 'directo', titulo: user.stream.title, inicio: Date.parse(user.stream.createdAt) / 1000 });
         items.set(user.stream.id, it);
       }
-      const guardados = ocGuardados()[login] || {};
       for (const it of items.values()) {
         if (it.tipo !== 'oculto') continue;
         it.juego = [...it.juegos].slice(0, 2).join(', ');
-        const g = guardados[it.id];
-        if (g && g.e) Object.assign(it, { estado: 'hallado', inicio: g.e, dom: g.d, total: g.t });
-        else {
-          // Último segundo ya probado, en los dominios principales (p) y en el resto (r).
-          it.hasta = g && g.h && typeof g.h === 'object' && g.c === it.cota ? g.h : { p: it.cota + 1, r: it.cota + 1 };
-          const fin = it.cota - CONFIG.ocultosHoras * 3600;
-          it.estado = ahora - it.cota > CONFIG.ocultosDias * 86400 ? 'antiguo' : it.hasta.p <= fin && it.hasta.r <= fin ? 'no' : 'pendiente';
-        }
+        it.estado = ahora - it.cota > CONFIG.ocultosDias * 86400 ? 'antiguo' : 'pendiente';
       }
-      const doms = await ocDominiosActuales(videos.map((v) => v.seekPreviewsURL));
+      const pesos = await ocPesosDominios(videos);
       if (oc.busqueda !== busqueda) return;
-      oc.doms = doms;
+      oc.pesos = pesos;
       oc.items = [...items.values()].sort((a, b) => (b.inicio || b.cota) - (a.inicio || a.cota));
       const ocultos = oc.items.filter((x) => x.tipo === 'oculto' && x.estado !== 'antiguo');
-      const hallados = ocultos.filter((x) => x.estado === 'hallado').length;
       oc.estado = !ocultos.length ? 'No hay directos sin publicar recientes en los clips del canal.'
         : ocultos.length + (ocultos.length === 1 ? ' directo no publicado' : ' directos no publicados') +
-          ' de los últimos ' + CONFIG.ocultosDias + ' días' + (hallados ? ' (' + hallados + (hallados === 1 ? ' ya recuperado)' : ' ya recuperados)') : '') +
-          '. Pulsa «Recuperar» en el que quieras ver.';
+          ' de los últimos ' + CONFIG.ocultosDias + ' días. Pulsa «Recuperar» en el que quieras ver.';
     } catch (e) {
       if (oc.busqueda === busqueda) oc.error = 'No se pudo buscar: ' + (e && e.message || e);
     } finally {
@@ -2581,12 +2570,13 @@
 
   // Botón «Recuperar» (o «Reintentar»): el directo pasa a la cola, que se busca de uno en uno.
   function ocRecuperar(it) {
-    if (it.estado === 'no') it.hasta = { p: it.cota + 1, r: it.cota + 1 };
+    if (it.estado === 'no') it.hechos = null;
     Object.assign(it, { estado: 'cola', turno: ++oc.turno, aviso: '' });
     ocDibujar();
     if (!oc.procesando) ocProcesarCola();
   }
-  // Botón «Quitar» (de la cola) o «Detener» (el que se está buscando). Lo probado se guarda.
+  // Botón «Quitar» (de la cola) o «Detener» (el que se está buscando). Lo ya probado se
+  // recuerda mientras siga la lista abierta.
   function ocQuitar(it) {
     it.estado = 'pendiente';
     if (it.ctrl) it.ctrl.abort();
@@ -2608,67 +2598,124 @@
     }
   }
 
-  // Se busca por horas: primero las 3 anteriores al primer clip (lo normal es que
-  // empezara ahí) en los 3 dominios que más usa Twitch, luego esas mismas horas en
-  // el resto de dominios, y después hasta CONFIG.ocultosHoras igual.
-  async function ocBuscarUno(it) {
-    const ctrl = it.ctrl = new AbortController();
-    const grupos = { p: oc.doms.slice(0, 3), r: oc.doms.slice(3) };
-    const fases = [['p', 1, 3], ['r', 1, 3], ['p', 4, CONFIG.ocultosHoras], ['r', 4, CONFIG.ocultosHoras]];
-    it.estado = 'buscando';
-    ocPintar();
-    for (const [g, h1, h2] of fases) {
-      for (let hora = h1; hora <= h2 && grupos[g].length; hora++) {
-        if (it.estado !== 'buscando' || ctrl.signal.aborted) break;
-        const tope = it.cota - hora * 3600;
-        if (it.hasta[g] <= tope) continue;
-        it.grupo = g;
-        await ocBuscarTramo(it, g, grupos[g], tope, ctrl.signal);
-        // Si mientras tanto se buscó otro canal, este ya no está en la lista: no se guarda.
-        if (oc.items.includes(it)) ocGuardar();
-        ocPintar();
-      }
-    }
-    if (it.estado === 'buscando') it.estado = ctrl.signal.aborted ? 'pendiente' : 'no';
-    it.ctrl = null;
-    if (oc.items.includes(it)) ocGuardar();
-    ocPintar();
+  // Busca el segundo en que empezó el directo. Twitch no lo da, y sin él no se puede
+  // formar la dirección de la carpeta, así que se prueban direcciones: cada prueba es una
+  // petición diminuta (no se descarga nada del vídeo hasta pulsar «Ver»).
+  // El navegador hace solo unos cientos por segundo, así que lo que cuenta es probar
+  // primero lo más probable: se reparte en trozos de 15 minutos por dominio y se van
+  // probando de más a menos probables. Lo normal es que el directo empezara poco antes
+  // del primer clip, en el dominio de siempre del canal. Sin clips (solo el último
+  // directo), Twitch da más o menos la hora del final: lo probable es unas horas antes.
+  const OC_TROZO = 900;
+  function ocTrozos(it) {
+    const n = Math.ceil(CONFIG.ocultosHoras * 3600 / OC_TROZO);
+    const cuando = it.clips ? (k) => 1 / (1 + k / 3) : (k) => 1 / (1 + Math.abs(k - 12) / 4);
+    const lista = [];
+    // Raíz del peso: el dominio de siempre va primero, pero sin dejar los demás para el final.
+    for (const [d, w] of ocPesosAhora()) for (let k = 0; k < n; k++) lista.push({ d, k, p: Math.sqrt(w) * cuando(k) });
+    return lista.sort((a, b) => b.p - a.p);
   }
 
-  async function ocBuscarTramo(it, g, doms, tope, signal) {
-    let siguiente = it.hasta[g] - 1;
-    let fallos = 0;
-    const aLaVez = Math.max(1, Math.round(CONFIG.ocultosALaVez / doms.length));
+  // Las pruebas en sí. Se ejecuta en un worker, fuera de la página (en una pestaña de
+  // Twitch con el vídeo y el chat va el doble de rápido), o aquí mismo si no se puede.
+  // Por eso no usa nada de fuera: le llega todo en «datos» y responde con «avisar».
+  async function ocProbar(datos, avisar, signal) {
+    const { canal, id, top, trozo, trozos, aLaVez } = datos;
+    const sha1 = async (s) => {
+      let x = '';
+      for (const b of new Uint8Array(await crypto.subtle.digest('SHA-1', new TextEncoder().encode(s)))) x += b.toString(16).padStart(2, '0');
+      return x;
+    };
+    const quedan = trozos.map(() => trozo);
+    const repetir = [];
+    let i = 0, ep = null, ultimoOk = Date.now(), hallado = false, sinRed = false;
+    const siguiente = () => {
+      if (repetir.length) return repetir.pop();
+      while (i < trozos.length) {
+        if (ep === null) ep = top - trozos[i].k * trozo;
+        if (ep > top - (trozos[i].k + 1) * trozo) return { t: i, ep: ep-- };
+        i++; ep = null;
+      }
+      return null;
+    };
     const obrero = async () => {
-      while (it.estado === 'buscando' && !signal.aborted) {
-        const ep = siguiente;
-        if (ep < tope) return;
-        siguiente--;
-        const dir = await ocCarpeta(oc.login, it.id, ep);
-        let errores = 0;
-        await Promise.all(doms.map(async (d) => {
-          try {
-            const r = await fetch('https://' + d + '.cloudfront.net/' + dir + '/chunked/index-dvr.m3u8', { signal });
-            if (!r.ok) return;
-            const t = await r.text();
-            if (!t.startsWith('#EXTM3U') || it.estado === 'hallado') return;
-            Object.assign(it, { estado: 'hallado', inicio: ep, dom: d, total: ocTotal(t) });
-          } catch (e) { errores++; }
-        }));
-        if (errores === doms.length && !signal.aborted) {
-          // Sin conexión o Twitch frenando: se repite este segundo un poco más tarde.
-          if (++fallos > 30) {
-            if (it.estado === 'buscando') Object.assign(it, { estado: 'pendiente', aviso: 'Twitch no responde: prueba otra vez en un rato' });
-            return;
+      while (!hallado && !sinRed && !(signal && signal.aborted)) {
+        const x = siguiente();
+        if (!x) return;
+        const dir = (await sha1(canal + '_' + id + '_' + x.ep)).slice(0, 20) + '_' + canal + '_' + id + '_' + x.ep;
+        try {
+          const r = await fetch('https://' + trozos[x.t].d + '.cloudfront.net/' + dir + '/chunked/index-dvr.m3u8', { signal });
+          if (r.ok) {
+            const lista = await r.text();
+            if (lista.startsWith('#EXTM3U') && !hallado) { hallado = true; avisar({ tipo: 'hallado', ep: x.ep, d: trozos[x.t].d, lista }); }
           }
-          siguiente = Math.max(siguiente, ep);
+          ultimoOk = Date.now();
+          if (--quedan[x.t] === 0) avisar({ tipo: 'trozo', t: x.t });
+        } catch (e) {
+          if (signal && signal.aborted) return;
+          // Sin conexión o Twitch frenando: se repite más tarde; a los 30 s sin respuesta, se para.
+          repetir.push(x);
+          if (Date.now() - ultimoOk > 30000) { sinRed = true; return; }
           await new Promise((r) => setTimeout(r, 1000));
         }
-        if (it.hasta[g] > ep + aLaVez) { it.hasta[g] = ep + aLaVez; ocPintar(); }
       }
     };
     await Promise.all(Array.from({ length: aLaVez }, obrero));
-    if (it.estado === 'buscando') it.hasta[g] = signal.aborted ? Math.min(it.hasta[g], siguiente + aLaVez) : tope;
+    avisar({ tipo: 'fin', sinRed, completo: !hallado && !sinRed && i >= trozos.length && !repetir.length });
+  }
+
+  async function ocBuscarUno(it) {
+    if (!it.hechos) it.hechos = new Set(); // trozos ya probados enteros
+    const trozos = ocTrozos(it).filter((t) => !it.hechos.has(t.d + '|' + t.k));
+    const datos = { canal: oc.login, id: it.id, top: Math.floor(it.cota), trozo: OC_TROZO, trozos: trozos.map((t) => ({ d: t.d, k: t.k })), aLaVez: CONFIG.ocultosALaVez };
+    Object.assign(it, { estado: 'buscando', desde: Date.now(), aviso: '' });
+    ocPintar();
+    const reloj = setInterval(ocPintar, 1000);
+    let fin = null;
+    await new Promise((listo) => {
+      let w = null, url = null, hecho = false;
+      const ctrl = new AbortController();
+      const mio = { abort: () => parar() };
+      // Una vez parado, lo que llegue tarde de esta búsqueda no cuenta (puede haber otra ya en marcha).
+      const parar = () => {
+        if (hecho) return;
+        hecho = true;
+        if (w) w.terminate();
+        if (url) URL.revokeObjectURL(url);
+        w = url = null;
+        ctrl.abort();
+        if (it.ctrl === mio) it.ctrl = null;
+        listo();
+      };
+      const avisar = (m) => {
+        if (hecho) return;
+        if (m.tipo === 'trozo') it.hechos.add(trozos[m.t].d + '|' + trozos[m.t].k);
+        else if (m.tipo === 'hallado') {
+          if (it.estado === 'buscando') {
+            Object.assign(it, { estado: 'hallado', inicio: m.ep, dom: m.d, total: ocTotal(m.lista) });
+            const v = oc.vistos[oc.login] = oc.vistos[oc.login] || {};
+            v[m.d] = (v[m.d] || 0) + 1;
+          }
+          parar();
+        } else if (m.tipo === 'fin') { fin = m; parar(); }
+      };
+      const aqui = () => { if (hecho) return; if (w) w.terminate(); w = null; ocProbar(datos, avisar, ctrl.signal); };
+      it.ctrl = mio; // «Detener», «Quitar» o buscar otro canal
+      try {
+        url = URL.createObjectURL(new Blob(['const ocProbar = ' + ocProbar.toString() +
+          ';\nonmessage = (m) => ocProbar(m.data, (x) => postMessage(x));'], { type: 'text/javascript' }));
+        w = new WorkerNativo(url);
+        w.onmessage = (e) => avisar(e.data);
+        w.onerror = aqui;
+        w.postMessage(datos);
+      } catch (e) { aqui(); }
+    });
+    clearInterval(reloj);
+    if (it.estado === 'buscando') {
+      if (fin && fin.sinRed) Object.assign(it, { estado: 'pendiente', aviso: 'Twitch no responde: prueba otra vez en un rato' });
+      else it.estado = fin && fin.completo ? 'no' : 'pendiente';
+    }
+    ocPintar();
   }
 
   // ── Panel ──
@@ -2793,10 +2840,9 @@
     const juego = it.juego ? ' · ' + it.juego : '';
     switch (it.estado) {
       case 'hallado': return 'Recuperado' + juego;
-      case 'buscando': return 'Buscando la hora de inicio…' + (it.grupo ? ' comprobando las ' +
-        new Date(it.hasta[it.grupo] * 1000).toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' }) : '');
+      case 'buscando': return 'Buscando la hora de inicio… ' + ocHms((Date.now() - it.desde) / 1000);
       case 'cola': return 'En cola: se busca cuando acabe el anterior';
-      case 'pendiente': return it.aviso || (it.hasta.p <= it.cota || it.hasta.r <= it.cota
+      case 'pendiente': return it.aviso || (it.hechos && it.hechos.size
         ? 'Búsqueda a medias: «Recuperar» sigue donde se quedó' : 'Sin buscar' + juego);
       case 'antiguo': return 'Más de ' + CONFIG.ocultosDias + ' días: Twitch ya lo habrá borrado';
       default: return 'No encontrado: ya está borrado o empezó más de ' + CONFIG.ocultosHoras + ' h antes del primer clip';
